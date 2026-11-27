@@ -230,6 +230,42 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Local change: `VICTORY_MOUSE_LOOK=1` turns the captured mouse into the
+/// stand-in pad for titles that read only the pad: its motion since the last
+/// poll into the right stick (the camera), its left button into the right
+/// trigger and its right button into the left trigger. `VICTORY_MOUSE_SENS`
+/// (default 1.0) scales the motion; `VICTORY_MOUSE_INVERT_Y=1` inverts it.
+/// Needs `VICTORY_MOUSE_CAPTURE=1` (no mouse readings otherwise).
+fn mouse_look(last: &mut Option<(i64, i64)>, mouse: Option<&MouseState>) -> PadState {
+    static SET: std::sync::OnceLock<(bool, f32, f32)> = std::sync::OnceLock::new();
+    let &(on, sens, invert) = SET.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_MOUSE_LOOK").is_some_and(|v| v == "1");
+        let sens = std::env::var("VICTORY_MOUSE_SENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let invert = if std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1") { -1.0 } else { 1.0 };
+        (on, sens, invert)
+    });
+    let Some(m) = mouse.filter(|_| on) else {
+        *last = None;
+        return PadState::default();
+    };
+    let (dx, dy) = last.map_or((0, 0), |(x, y)| (m.position_x - x, m.position_y - y));
+    *last = Some((m.position_x, m.position_y));
+    // 25 pixels between two polls push the stick all the way.
+    let stick = |d: i64| (d as f32 * 0.04 * sens).clamp(-1.0, 1.0);
+    let held = |bit: u32| if m.buttons & bit != 0 { 1.0 } else { 0.0 };
+    PadState {
+        left_trigger: held(2),
+        right_trigger: held(1),
+        right_x: stick(dx),
+        right_y: -stick(dy) * invert,
+        ..PadState::default()
+    }
+}
+
 /// Two pads as one: buttons of both, and of each axis and trigger the one
 /// pushed further.
 fn merged(a: PadState, b: PadState) -> PadState {
@@ -447,6 +483,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The mouse's position at the last poll, for [`mouse_look`].
+    look: Option<(i64, i64)>,
 }
 
 pub struct Hub {
@@ -494,6 +532,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                look: None,
             }),
             returned: Condvar::new(),
         }));
@@ -581,9 +620,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let stand_in = merged(fallback(&keys), mouse_look(&mut self.look, mouse.as_ref()));
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -592,7 +632,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
