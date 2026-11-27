@@ -116,11 +116,20 @@ enum Set {
     Off,
     Estimate(f32),
     Constant(f32),
+    /// Local change: `<level>+<floor>`: the estimate's share, and a light no
+    /// point is left under (the constant's colour, shaded in creases), so a
+    /// room the screen's light says little about is dim instead of black.
+    EstimateFloor(f32, f32),
 }
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if let Some((level, floor)) = set.split_once('+')
+        && let (Some(level), Some(floor)) = (number(level), number(floor))
+    {
+        return Set::EstimateFloor(level, floor);
+    }
     match set.strip_prefix("constant:") {
         Some(level) => number(level).map_or(Set::Off, Set::Constant),
         None => number(set).map_or(Set::Off, Set::Estimate),
@@ -433,7 +442,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
     float3 found;
-    if (constant > 0.0) {
+    if (constant > 0.0 && level == 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
         light[p] = pack(found);
         return;
@@ -460,6 +469,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // Local change (`<level>+<floor>`): never under the floor.
+    if (constant > 0.0) found = max(found, float3(1.0, 0.98, 0.94) * constant * open);
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -692,15 +703,16 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
+        (_, Set::EstimateFloor(level, floor), _) => (level, floor),
     };
-    let estimate = role == Role::Miss || constant == 0.0;
+    let estimate = role == Role::Miss || level > 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
         }
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::Air && ((level == 0.0 && constant > 0.0) || air() == 0.0) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -750,7 +762,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if level > 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
