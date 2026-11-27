@@ -1,0 +1,113 @@
+@echo off
+setlocal EnableExtensions
+rem VIctory-Lite launcher: settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
+rem See README.md, "VIctory-Lite". Usage:
+rem   Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
+rem   or set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
+rem Build first: cargo build --locked --profile diag -p victory --features diagnostics
+
+set "root=%~dp0"
+set "exe=%root%target\diag\victory.exe"
+if not exist "%exe%" set "exe=%root%target\release\victory.exe"
+if not exist "%exe%" (
+  echo Not built yet. Run: cargo build --locked --profile diag -p victory --features diagnostics
+  pause & exit /b 1
+)
+set "game=%~1"
+if not defined game if defined VICTORY_GAME_DIR set "game=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
+if not defined game (
+  echo Pass the path of your own dump's game_scarlett_master.exe, or set VICTORY_GAME_DIR.
+  pause & exit /b 2
+)
+if not exist "%game%" ( echo Not found: %game% & pause & exit /b 2 )
+
+rem ---- The fork's own settings (scripts\play-foxhound.ps1) ----
+set "VICTORY_THIN=1"
+set "VICTORY_JOIN_PARTS=8"
+set "VICTORY_RELAY=2"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+set "VICTORY_INDIRECT_WINDOW=1"
+set "VICTORY_INDIRECT_BATCH=2"
+set "VICTORY_UPLOAD_AHEAD=1"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_WC_NO_BACK=1"
+set "VICTORY_WC_NO_BACK_MIN_KB=1024"
+set "VICTORY_SOFT_VIEWS=copies"
+set "VICTORY_RIPE_BLOCKS=0"
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_TEXTURE_CATCHUP=0"
+set "VICTORY_TEXTURE_STAGE_MS=16"
+set "VICTORY_LEVELS_ON_DEMAND=0"
+set "VICTORY_PRELUDE_UPLOADS=1"
+set "VICTORY_SHOW_NEW_LATER=1"
+set "VICTORY_POOL_SMALL=0"
+set "VICTORY_TABLED_REREAD=1"
+set "VICTORY_QUEUE_HOST_TEXTURES=0"
+set "VICTORY_HEAP_SYNC_FIRST=1"
+set "VICTORY_SYNC_IN_PLACE=1"
+set "VICTORY_SPANS_QUICK=1"
+set "VICTORY_SYNC_FINE=1"
+set "VICTORY_HEAP_SYNC_AT_SUBMIT=1"
+set "VICTORY_AMBIENT_AIR=1.5"
+set "VICTORY_AMBIENT_SPECULAR=1"
+set "VICTORY_EARLY_DEPTH=1"
+set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
+set "VICTORY_PIPELINE_BOOK=1"
+
+rem ---- VIctory-Lite: low memory (16 GB RAM, 6 GB VRAM) ----
+rem Pipeline compilers not starved on 6-core CPUs
+set "VICTORY_PIPELINE_LOWEST=0"
+rem Smaller copies of title memory: 512 KB windows, tails for windows without a length
+set "VICTORY_WINDOW_KB=512"
+set "VICTORY_WINDOW_TAILS=1"
+rem Texture pool off: ~1 GB less shared GPU memory, ~700 MB less VRAM
+set "VICTORY_TEXTURE_POOL=0"
+set "VICTORY_TEXTURE_ROOM_PERCENT=90"
+rem Render-target reserve sized for 720p: at 3,072 MB it is never let go there, textures starve (black walls)
+set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
+rem Stand-in light; for a floor in dark rooms use e.g. 1.5+0.3
+set "VICTORY_AMBIENT=1.5"
+rem Mouse as the right stick (camera); left button RT, right button LT
+set "VICTORY_MOUSE_CAPTURE=1"
+set "VICTORY_MOUSE_LOOK=1"
+set "VICTORY_MOUSE_WARP=1"
+if not defined VICTORY_MOUSE_SENS set "VICTORY_MOUSE_SENS=1.0"
+
+rem DLSS Quality at 720p output (853x480 -> 1280x720): needs NVIDIA's Streamline DLLs
+rem (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA's GitHub). Without them: 1080p, no DLSS
+rem (the title's FSR4 refuses 720p).
+if not defined VICTORY_STREAMLINE_DIR set "VICTORY_STREAMLINE_DIR=%root%nvidia-sdk\Streamline\bin\x64"
+if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
+  set "VICTORY_DLSS=1"
+  if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=quality"
+  if not defined VICTORY_OUTPUT set "VICTORY_OUTPUT=1280x720"
+) else (
+  echo No DLSS files in "%VICTORY_STREAMLINE_DIR%": running at 1080p without DLSS.
+  echo Run Get-NVIDIA-DLSS.cmd once for DLSS and the 720p mode.
+)
+
+if not defined VICTORY_LOG set "VICTORY_LOG=info"
+set "VICTORY_D3D12_DRED=light"
+
+rem One log per start, in logs\ next to this file
+set "stamp="
+for /f "usebackq delims=" %%t in (`powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"`) do set "stamp=%%t"
+if not defined stamp set "stamp=%RANDOM%%RANDOM%"
+if not exist "%root%logs" mkdir "%root%logs"
+set "log=%root%logs\lite-%stamp%.log"
+echo Logging to "%log%" ...
+pushd "%root%"
+"%exe%" run "%game%" --console series-s --execute > "%log%" 2>&1
+set "rc=%errorlevel%"
+popd
+echo.
+echo Exit code: %rc%  (log: %log%)
+pause
+exit /b %rc%

@@ -1,3 +1,98 @@
+# VIctory-Lite
+
+**VIctory for low-memory PCs: 16 GB of RAM and a 6 GB NVIDIA card.**
+A fork of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+(itself built on [Marvisak/VIctory](https://github.com/Marvisak/VIctory) and many
+other forks, see their README below), tuned and fixed for machines the other
+forks were not tested on. Everything of the original is here; what this fork
+adds is in [What VIctory-Lite changes](#what-victory-lite-changes).
+
+This repository holds **no game files**. You need your own copy (your own
+dump); see the asset policy below.
+
+## Status (2026-11-28)
+
+Measured on one laptop, Windows 11: Intel i7-10750H (6 cores), **NVIDIA RTX 2060
+Mobile 6 GB** with Intel UHD (Optimus), **16 GB RAM**, NVMe SSD. Series S
+profile, `Play-Lite.cmd` (720p output, DLSS Quality).
+
+| | Result |
+|---|---|
+| Opening (prison), once the scene has loaded | **10-12 fps** (85-100 ms a frame) |
+| First 2-4 minutes of a new scene (textures streaming) | 3-9 fps, varies with what Windows still has cached |
+| Stability | no crash in 5-15 minute test runs with these settings; longer sessions are being tested |
+| Card memory (6 GB card, budget 5,187 MB) | peak 4.7 GB |
+| Shared GPU memory (budget 7,423 MB on 16 GB RAM) | peak 5.0-6.3 GB |
+| Open world | runs, slower than the prison; not measured yet |
+
+Before these changes the same laptop ran at about 3 fps, with black walls,
+and crashed after 2 to 16 minutes (the card or the shared GPU memory full).
+
+Other PCs: should work on any PC with 16 GB of RAM and a 6-8 GB RTX card, and
+the memory settings do no harm on bigger ones, but only the laptop above has
+been tested. Reports welcome (open an issue with your log).
+
+## What VIctory-Lite changes
+
+Code (each its own commit):
+
+- **Optimus laptops: the NVIDIA GPU, not the integrated one.** The device was
+  made on DXGI's default adapter, which on a hybrid laptop can be the Intel
+  GPU. It is now made on the high-performance adapter first.
+- **720p output** (`VICTORY_OUTPUT=1280x720`, with `VICTORY_RENDER_SCALE`
+  and `VICTORY_UPSCALER`): Belobug's resolution patch, ported. With DLSS on it
+  works on the Series S profile; the title's render targets shrink (peak card
+  memory 5,154 -> 4,571 MB, same frame rate).
+- **Mouse as the camera** (`VICTORY_MOUSE_LOOK=1` with
+  `VICTORY_MOUSE_CAPTURE=1`): the title reads only the pad, so the mouse's
+  motion becomes the right stick; left button RT, right button LT.
+  `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`.
+- **A floor for the stand-in light** (`VICTORY_AMBIENT=<level>+<floor>`, e.g.
+  `1.5+0.3`): dark rooms dim instead of black. Off in the launcher.
+
+Settings (`Play-Lite.cmd`), each measured in the same 5-8 minute run:
+
+| Setting | Why | Measured |
+|---|---|---|
+| `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024` | The 3,072 MB reserve for render targets is only let go once they reach half of it; at 720p they never do, and textures waited for good with 1 GB of the card free: **black walls** | textures on the card 1.3 -> 1.9 GB, walls textured |
+| `VICTORY_TEXTURE_POOL=0` | the pool's 64 MB blocks held shared and card memory | shared GPU memory -1 GB, card -700 MB, no "pooled texture" errors |
+| `VICTORY_WINDOW_KB=512`, `VICTORY_WINDOW_TAILS=1` | copies of title memory cut closer to what is read | window copies 3.1 -> 2.2 GB, free RAM 1 -> 2.2 GB |
+| `VICTORY_OUTPUT=1280x720`, DLSS Quality | smaller render targets, less card time | card -600 MB; DLSS 5.7 -> 9.5 fps |
+| `VICTORY_TEXTURE_ROOM_PERCENT=90` | room for textures once the above freed it | faster texture loading, card still under 4.8 GB |
+| `VICTORY_PIPELINE_LOWEST=0` | pipeline compilers starved at the lowest priority on 6 cores | hundreds of pipelines no longer stuck "being made" |
+
+Tried and left out: `VICTORY_LEVELS_ON_DEMAND=1` (no gain here), faster texture
+staging (`VICTORY_TEXTURE_STAGE_MS=120`, ran the shared GPU memory out),
+DLSS Ultra Performance (flicker, slower loading).
+
+## Quick start (VIctory-Lite)
+
+1. Install Rust (rustup) and Visual Studio's C++ build tools, as in
+   [How to run it](#how-to-run-it).
+2. Build: `cargo build --locked --profile diag -p victory --features diagnostics`
+3. Copy `victory.example.toml` to `victory.toml` and set `game_dir` to your own dump.
+4. Get NVIDIA's DLSS files once: `Get-NVIDIA-DLSS.cmd` (from NVIDIA's GitHub).
+5. Translate the shaders once (a few minutes):
+   `target\diag\victory.exe shaders "<your dump>\shaders.rpf" --jobs 6`
+6. Play once to the first scene with `Play-Lite.cmd "<your dump>\game_scarlett_master.exe"`,
+   close it, then build every pipeline the game knows (an hour on 6 cores;
+   it goes on where it stopped): `target\diag\victory.exe warm --jobs 6`.
+   Without this, much of the world is drawn black while pipelines compile.
+7. Play with `Play-Lite.cmd`. Controls without a pad: WASD move, mouse or
+   IJKL camera, Enter A, Backspace B, X/Y, Q/E bumpers, Esc menu.
+
+## Known issues (VIctory-Lite)
+
+- 16 GB of RAM is still tight: the emulator holds 18-19 GB, so Windows pages
+  to the SSD; loading a new area is slow for a few minutes. 32 GB helps most.
+- No ray tracing (as upstream): a stand-in estimates the indirect light.
+- About 20 of the title's compute programs need 64-lane waves, which NVIDIA
+  cards do not have: a few effects are missing.
+
+---
+
+*The original README of VIctory-NVIDIA follows.*
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
