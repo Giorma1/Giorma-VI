@@ -26,12 +26,14 @@ profile, `Play-Lite.cmd` (720p output, DLSS Quality).
 | | Result |
 |---|---|
 | Gets to | main menu, opening cutscenes, first playable scene (prison), open world |
-| Prison scene, once loaded | **10-12 fps** (85-100 ms a frame) |
+| Prison scene, once loaded | **10-12 fps** (85-105 ms a frame) |
 | First 2-4 minutes of a new scene (textures streaming) | 3-9 fps |
 | Open world | runs at 2-4 fps; not tuned yet |
-| Stability | no crash in 5-15 minute test runs in the prison; in the open world a crash after about 12 minutes when the shared GPU memory runs full (being worked on) |
-| Card memory (budget 5,187 MB) | peak 4.7 GB |
-| Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 5.0-6.3 GB in the prison, up to 7.7 GB in the open world |
+| Stability | no crash in 5-15 minute test runs in the prison; in the open world a crash after about 12 minutes on the previous base (shared GPU memory full), being tested on the current one |
+| Card memory (budget 5,187 MB) | peak 4.75 GB |
+| Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 6.1 GB peak in the prison; reached 7.7 GB in the open world on the previous base |
+| Memory the emulator holds | 17.5 GB in the prison (19.3 GB before upstream's memory stack) |
+| Pipelines refused by the driver | 0 (64-lane programs now run on 32-lane NVIDIA waves) |
 
 The same laptop with the upstream settings: about 3 fps in the prison, black
 walls, crashes after 2-16 minutes.
@@ -75,6 +77,7 @@ scripted 5-8 minute run against the one before:
 | `VICTORY_OUTPUT=1280x720`, DLSS Quality | smaller render targets, less card time | card -600 MB; DLSS alone 5.7 -> 9.5 fps |
 | `VICTORY_TEXTURE_ROOM_PERCENT=90` | room for textures once the above freed it | faster texture loading, card still under 4.8 GB |
 | `VICTORY_PIPELINE_LOWEST=0` | pipeline compilers starved at the lowest priority on 6 cores | hundreds of pipelines no longer stuck "being made" |
+| `VICTORY_SLOT_EVICT=1`, `VICTORY_ALLOCATOR_TRIM=1`, `VICTORY_BUDGET_PACK=1` | upstream's memory stack (texture slots left unused given back, old command allocators renewed, small buffers packed), on in upstream's own launcher | memory held 19.3 -> 17.5 GB, shared GPU memory peak 6.35 -> 6.1 GB |
 
 Tried and left out: `VICTORY_LEVELS_ON_DEMAND=1` (no gain here), faster
 texture staging (`VICTORY_TEXTURE_STAGE_MS=120`: ran the shared GPU memory
@@ -118,14 +121,17 @@ and [docs/](docs/).
 
 ## Known issues
 
-- 16 GB of RAM is still tight: the emulator holds 18-23 GB, so Windows pages
+- 16 GB of RAM is still tight: the emulator holds 17.5-23 GB, so Windows pages
   to the SSD, and loading a new area is slow for a few minutes. 32 GB helps
   most.
-- In the open world the copies of title memory grow back past what the shared
-  GPU memory holds (about 5 GB after 12 minutes): the next thing to fix.
+- In the open world the copies of title memory grew back past what the shared
+  GPU memory holds (about 5 GB after 12 minutes) on the previous base; the
+  current one (upstream's memory stack, `VICTORY_SLOT_EVICT`,
+  `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK`) holds 1.8 GB less and is
+  being tested there.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
-- About 20 of the title's compute programs need 64-lane waves, which NVIDIA
-  cards do not have: a few effects are missing.
+- The title's 64-lane compute programs now run on NVIDIA's 32-lane waves
+  (upstream, 2026-11-28): no pipeline is refused any more on the RTX 2060.
 
 ## Credits
 

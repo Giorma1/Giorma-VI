@@ -60,6 +60,11 @@ set "VICTORY_AMBIENT_SPECULAR=1"
 set "VICTORY_EARLY_DEPTH=1"
 set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
 set "VICTORY_PIPELINE_BOOK=1"
+rem Upstream's memory stack (on by default there since 2026-11-28): unused texture slots given back,
+rem old command allocators renewed, small buffers packed
+set "VICTORY_SLOT_EVICT=1"
+set "VICTORY_ALLOCATOR_TRIM=1"
+set "VICTORY_BUDGET_PACK=1"
 
 rem ---- VIctory-Lite: low memory (16 GB RAM, 6 GB VRAM) ----
 rem Pipeline compilers not starved on 6-core CPUs
