@@ -86,8 +86,16 @@ rem Mouse as the right stick (camera); left button RT, right button LT
 rem Window twice the title's size (the picture is stretched; the render size stays)
 set "VICTORY_WINDOW_SCALE=2"
 set "VICTORY_MOUSE_CAPTURE=1"
-set "VICTORY_MOUSE_LOOK=1"
-set "VICTORY_MOUSE_WARP=1"
+rem Keys and mouse from bindings.ini (upstream's mouse and keyboard, ItsMK1/VIctory-MnK-patches):
+rem Shift sprint, Space jump, F enter vehicle, Ctrl crouch. Without the file: our own mouse look.
+if exist "%root%bindings.ini" (
+    set "VICTORY_MNK_BINDINGS=%root%bindings.ini"
+    set "VICTORY_MOUSE_LOOK=0"
+    set "VICTORY_MOUSE_WARP=0"
+) else (
+    set "VICTORY_MOUSE_LOOK=1"
+    set "VICTORY_MOUSE_WARP=1"
+)
 if not defined VICTORY_MOUSE_SENS set "VICTORY_MOUSE_SENS=3.0"
 
 rem DLSS Quality at 720p output (853x480 -> 1280x720): needs NVIDIA's Streamline DLLs
