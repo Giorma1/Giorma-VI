@@ -72,6 +72,9 @@ set "VICTORY_PIPELINE_LOWEST=0"
 rem Smaller copies of title memory: 512 KB windows, tails for windows without a length
 set "VICTORY_WINDOW_KB=512"
 set "VICTORY_WINDOW_TAILS=1"
+rem Under shared-memory pressure (85% of its budget), idle windows' slots are put back to null so the
+rem windows can go (local change; the open world grew them to 5 GB and ran the shared memory out)
+set "VICTORY_WINDOW_EVICT=1"
 rem Texture pool off: ~1 GB less shared GPU memory, ~700 MB less VRAM
 set "VICTORY_TEXTURE_POOL=0"
 set "VICTORY_TEXTURE_ROOM_PERCENT=90"
@@ -80,6 +83,8 @@ set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
 rem Stand-in light; for a floor in dark rooms use e.g. 1.5+0.3
 set "VICTORY_AMBIENT=1.5"
 rem Mouse as the right stick (camera); left button RT, right button LT
+rem Window twice the title's size (the picture is stretched; the render size stays)
+set "VICTORY_WINDOW_SCALE=2"
 set "VICTORY_MOUSE_CAPTURE=1"
 set "VICTORY_MOUSE_LOOK=1"
 set "VICTORY_MOUSE_WARP=1"

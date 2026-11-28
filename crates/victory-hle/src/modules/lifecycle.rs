@@ -271,7 +271,10 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
     let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
+    // Local change (VIctory-Lite): a top-level window `VICTORY_WINDOW_SCALE`
+    // times the title's size, then fitted as before.
+    let (asked_w, asked_h) = if parent.is_null() { scaled(width, height, window_scale()) } else { (width, height) };
+    let fitted = fit_with_limit(&area, asked_w, asked_h, limit);
     if !parent.is_null() || known == 0 || fitted == (width, height) {
         return (x, y, width, height);
     }
@@ -280,6 +283,27 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// Local change (VIctory-Lite): `VICTORY_WINDOW_SCALE=<factor>` (1 to 4,
+/// e.g. `2`): the title's window that many times its size before it is
+/// fitted to the screen. The swap chain stretches what it shows, so the
+/// title's render size stays (a 720p output in a 1440p window on a 4K
+/// laptop screen). Unset or invalid: 1, as before.
+fn window_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (1.0..=4.0).contains(v))
+            .unwrap_or(1.0)
+    })
+}
+
+/// `width` x `height` times `scale`, rounded.
+fn scaled(width: i32, height: i32, scale: f32) -> (i32, i32) {
+    ((width as f32 * scale).round() as i32, (height as f32 * scale).round() as i32)
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
