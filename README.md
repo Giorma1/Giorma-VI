@@ -28,10 +28,10 @@ profile, `Play-Lite.cmd` (720p output, DLSS Quality).
 | Gets to | main menu, opening cutscenes, first playable scene (prison), open world |
 | Prison scene, once loaded | **10-12 fps** (85-105 ms a frame) |
 | First 2-4 minutes of a new scene (textures streaming) | 3-9 fps |
-| Open world | runs at 2-4 fps; not tuned yet |
-| Stability | **20 minutes without a crash** in the prologue (scripted run, 9-11 fps throughout, memory steady at 17.6-18.1 GB); in the open world a crash after 12-13 minutes when the shared GPU memory ran full, which `VICTORY_WINDOW_EVICT` is meant to prevent (being tested there) |
+| Open world | **5-11 fps** (8-10 most of the time, 5 while a new area streams in) |
+| Stability | **26 minutes of open-world play without a crash** (played by hand, closed by the player); 20 minutes in the prologue (scripted). With the 512 KB window grid the open world crashed after 10-13 minutes when the shared GPU memory ran full |
 | Card memory (budget 5,187 MB) | peak 4.75 GB |
-| Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 6.1 GB peak in the prison; reached 7.7 GB in the open world on the previous base |
+| Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 4.1 GB on average in the prison; in the open world 3.5-4.7 GB, 7.0 GB peak while a new area loads (7.7 GB and a lost device with the 512 KB grid) |
 | Memory the emulator holds | 17.5 GB in the prison (19.3 GB before upstream's memory stack) |
 | Pipelines refused by the driver | 0 (64-lane programs now run on 32-lane NVIDIA waves) |
 
@@ -70,7 +70,10 @@ Each is its own commit:
   draw makes again by itself get those slots put back to null, as upstream's
   slot eviction does for textures; the window then goes and is made anew if
   read again. Forced at 60% for 8 minutes: no crash, no picture fault, same
-  frame rate.
+  frame rate. In the open world it frees little (0-3 MB a pass): the heap's
+  per-frame pass over its buffer views holds nearly every window and keeps
+  it in use. It stays on as a last guard; the 64 KB window grid (below) is
+  what keeps the open world under the line.
 - **A larger window** (`VICTORY_WINDOW_SCALE=2`): the 720p output in a
   2560x1440 window; the picture is stretched, the render size stays.
 
@@ -83,7 +86,7 @@ scripted 5-8 minute run against the one before:
 |---|---|---|
 | `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024` | The 3,072 MB kept for render targets is only let go once they reach half of it; at 720p they never do, so textures waited for good with 1 GB of the card free: **black walls** | textures on the card 1.3 -> 1.9 GB, walls textured |
 | `VICTORY_TEXTURE_POOL=0` | the pool's 64 MB blocks held shared and card memory | shared GPU memory -1 GB, card -700 MB, no "pooled texture" errors |
-| `VICTORY_WINDOW_KB=512`, `VICTORY_WINDOW_TAILS=1` | copies of title memory cut closer to what is read | window copies 3.1 -> 2.2 GB, free RAM 1 -> 2.2 GB |
+| `VICTORY_WINDOW_KB=64`, `VICTORY_WINDOW_TAILS=1` | copies of title memory cut closer to what is read: a window is the PC's memory, all of it, however little of it is read | 4 MiB -> 512 KB: window copies 3.1 -> 2.2 GB. 512 -> 256 -> 128 -> 64 KB (8-minute runs, same frame rate): shared GPU memory on average 4.79 -> 4.50 -> 4.24 -> 4.08 GB, slot windows 2.33 -> 1.66 GB. **In the open world this is what stopped the crash** |
 | `VICTORY_OUTPUT=1280x720`, DLSS Quality | smaller render targets, less card time | card -600 MB; DLSS alone 5.7 -> 9.5 fps |
 | `VICTORY_TEXTURE_ROOM_PERCENT=90` | room for textures once the above freed it | faster texture loading, card still under 4.8 GB |
 | `VICTORY_PIPELINE_LOWEST=0` | pipeline compilers starved at the lowest priority on 6 cores | hundreds of pipelines no longer stuck "being made" |
@@ -93,7 +96,9 @@ Tried and left out: `VICTORY_LEVELS_ON_DEMAND=1` (no gain here), faster
 texture staging (`VICTORY_TEXTURE_STAGE_MS=120`: ran the shared GPU memory
 out), DLSS Ultra Performance (flicker, slower loading), the renderer ports of
 Belobug's fork (`VICTORY_PORT_*`: less CPU time, but the memory they pin
-crashed earlier).
+crashed earlier), title memory in place (`VICTORY_INPLACE=1`: only 166
+windows, 147 MB, could be opened; the other ~8,900 lie in the title's page
+pool, which the host cannot open).
 
 ### What is learned
 
@@ -134,11 +139,10 @@ and [docs/](docs/).
 - 16 GB of RAM is still tight: the emulator holds 17.5-23 GB, so Windows pages
   to the SSD, and loading a new area is slow for a few minutes. 32 GB helps
   most.
-- In the open world the copies of title memory grew back past what the shared
-  GPU memory holds (about 5 GB after 12 minutes) on the previous base; the
-  current one (upstream's memory stack, `VICTORY_SLOT_EVICT`,
-  `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK`) holds 1.8 GB less and is
-  being tested there.
+- In the open world the shared GPU memory still reaches 7.0 of 7.4 GB for a
+  minute or two while a new area loads; frame rate drops to 3-5 fps then.
+  One 26-minute session so far: longer play and faster driving are not yet
+  measured.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
 - The title's 64-lane compute programs now run on NVIDIA's 32-lane waves
   (upstream, 2026-11-28): no pipeline is refused any more on the RTX 2060.

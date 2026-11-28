@@ -70,7 +70,7 @@ rem ---- VIctory-Lite: low memory (16 GB RAM, 6 GB VRAM) ----
 rem Pipeline compilers not starved on 6-core CPUs
 set "VICTORY_PIPELINE_LOWEST=0"
 rem Smaller copies of title memory: 512 KB windows, tails for windows without a length
-set "VICTORY_WINDOW_KB=512"
+set "VICTORY_WINDOW_KB=64"
 set "VICTORY_WINDOW_TAILS=1"
 rem Under shared-memory pressure (85% of its budget), idle windows' slots are put back to null so the
 rem windows can go (local change; the open world grew them to 5 GB and ran the shared memory out)
