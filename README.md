@@ -38,6 +38,12 @@ profile, `Play-Lite.cmd` (720p output, DLSS Quality).
 The same laptop with the upstream settings: about 3 fps in the prison, black
 walls, crashes after 2-16 minutes.
 
+Videos of one session on that laptop (filmed with a phone, no frame
+generation, 720p with DLSS Quality, no crash):
+
+- [Part 1: prison prologue (9 min)](https://www.youtube.com/watch?v=sAJfiAuPFjY)
+- [Part 2: open world and the Gone Fishing mission (13 min)](https://www.youtube.com/watch?v=I-yNB_StpCM)
+
 Other PCs: it should run on any PC with 16 GB of RAM and a 6-8 GB RTX card,
 and the memory settings do no harm on bigger ones, but only the laptop above
 has been tested. Reports are welcome: open an issue with your log and your
