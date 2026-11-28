@@ -29,7 +29,7 @@ profile, `Play-Lite.cmd` (720p output, DLSS Quality).
 | Prison scene, once loaded | **10-12 fps** (85-105 ms a frame) |
 | First 2-4 minutes of a new scene (textures streaming) | 3-9 fps |
 | Open world | **5-11 fps** (8-10 most of the time, 5 while a new area streams in) |
-| Stability | **26 minutes of open-world play without a crash** (played by hand, closed by the player); 20 minutes in the prologue (scripted). With the 512 KB window grid the open world crashed after 10-13 minutes when the shared GPU memory ran full |
+| Stability | **53 minutes of open-world play without a crash** (played by hand, closed by the player; 26 minutes in an earlier session); 20 minutes in the prologue (scripted). With the 512 KB window grid the open world crashed after 10-13 minutes when the shared GPU memory ran full |
 | Card memory (budget 5,187 MB) | peak 4.75 GB |
 | Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 4.1 GB on average in the prison; in the open world 3.5-4.7 GB, 7.0 GB peak while a new area loads (7.7 GB and a lost device with the 512 KB grid) |
 | Memory the emulator holds | 17.5 GB in the prison (19.3 GB before upstream's memory stack) |
@@ -104,7 +104,12 @@ out), DLSS Ultra Performance (flicker, slower loading), the renderer ports of
 Belobug's fork (`VICTORY_PORT_*`: less CPU time, but the memory they pin
 crashed earlier), title memory in place (`VICTORY_INPLACE=1`: only 166
 windows, 147 MB, could be opened; the other ~8,900 lie in the title's page
-pool, which the host cannot open).
+pool, which the host cannot open). For frame rate in the open world (8-minute
+scripted runs, two plain runs differ by up to 1 fps): DLSS Performance
+(+0.3-1 fps for a much blurrier picture), `VICTORY_FILL_TITLE=1` (the wait
+for the card moved to the next read, no gain), `VICTORY_CARD_AWAKE=0` and the
+stand-in's air and reflections off (no gain beyond the noise), a release build
+without diagnostics (no gain seen in 53 minutes of play).
 
 ### What is learned
 
@@ -114,6 +119,12 @@ pool, which the host cannot open).
   those copies helps more than anything that saves CPU or GPU time.
 - On a 6 GB card the emulator's reserves, sized for 12-24 GB cards, starve
   the textures.
+- The frame rate in the open world is the card's: it is busy 98% of a
+  frame, the title's own commands alone take about 58 ms of it (timed per
+  command), and the laptop's card runs at its heat limit (84-85 C, 1,700
+  instead of 1,965 MHz) most of the time. Once a frame the emulator also
+  waits for the card before it reads memory a shader may have written, so the
+  processor and the card take turns for part of the frame.
 - The first world load needs every pipeline built ahead
   (`victory.exe warm`); without it most of the world is drawn black while
   hundreds of pipelines compile.
