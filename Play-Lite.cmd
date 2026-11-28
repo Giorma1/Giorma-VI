@@ -88,7 +88,7 @@ set "VICTORY_WINDOW_SCALE=2"
 set "VICTORY_MOUSE_CAPTURE=1"
 set "VICTORY_MOUSE_LOOK=1"
 set "VICTORY_MOUSE_WARP=1"
-if not defined VICTORY_MOUSE_SENS set "VICTORY_MOUSE_SENS=2.0"
+if not defined VICTORY_MOUSE_SENS set "VICTORY_MOUSE_SENS=4.0"
 
 rem DLSS Quality at 720p output (853x480 -> 1280x720): needs NVIDIA's Streamline DLLs
 rem (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA's GitHub). Without them: 1080p, no DLSS

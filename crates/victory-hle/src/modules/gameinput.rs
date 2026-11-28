@@ -231,38 +231,95 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 /// Local change: `VICTORY_MOUSE_LOOK=1` turns the captured mouse into the
-/// stand-in pad for titles that read only the pad: its motion since the last
-/// poll into the right stick (the camera), its left button into the right
-/// trigger and its right button into the left trigger. `VICTORY_MOUSE_SENS`
-/// (default 1.0) scales the motion; `VICTORY_MOUSE_INVERT_Y=1` inverts it.
-/// Needs `VICTORY_MOUSE_CAPTURE=1` (no mouse readings otherwise).
-fn mouse_look(last: &mut Option<(i64, i64)>, mouse: Option<&MouseState>) -> PadState {
-    static SET: std::sync::OnceLock<(bool, f32, f32)> = std::sync::OnceLock::new();
-    let &(on, sens, invert) = SET.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_MOUSE_LOOK").is_some_and(|v| v == "1");
-        let sens = std::env::var("VICTORY_MOUSE_SENS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0);
-        let invert = if std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1") { -1.0 } else { 1.0 };
-        (on, sens, invert)
+/// stand-in pad for titles that read only the pad: its speed into the right
+/// stick (the camera), its left button into the right trigger and its right
+/// button into the left trigger. `VICTORY_MOUSE_SENS` (default 1.0) scales the
+/// motion; `VICTORY_MOUSE_INVERT_Y=1` inverts it. Needs
+/// `VICTORY_MOUSE_CAPTURE=1` (no mouse readings otherwise).
+///
+/// The pad is polled every 8 ms, but at 8-10 frames a second the title reads
+/// it every 100-120 ms: the motion of the last 8 ms alone was what it saw, so
+/// most of a sweep was lost and a slow one did nothing. The stick now follows
+/// the mouse's speed averaged over `VICTORY_MOUSE_SMOOTH_MS` (60 by default;
+/// 0: the last poll alone), and any motion pushes it at least past the
+/// title's dead zone (`VICTORY_MOUSE_DEADZONE`, 0.2 of the stick by default).
+fn mouse_look(look: &mut Look, mouse: Option<&MouseState>, now: Instant) -> PadState {
+    struct Set {
+        on: bool,
+        sens: f32,
+        invert: f32,
+        smooth_s: f32,
+        dead: f32,
+    }
+    static SET: std::sync::OnceLock<Set> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite());
+        Set {
+            on: std::env::var_os("VICTORY_MOUSE_LOOK").is_some_and(|v| v == "1"),
+            sens: num("VICTORY_MOUSE_SENS").filter(|v| *v > 0.0).unwrap_or(1.0),
+            invert: if std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1") { -1.0 } else { 1.0 },
+            smooth_s: num("VICTORY_MOUSE_SMOOTH_MS").unwrap_or(60.0).clamp(0.0, 500.0) / 1000.0,
+            dead: num("VICTORY_MOUSE_DEADZONE").unwrap_or(0.2).clamp(0.0, 0.9),
+        }
     });
-    let Some(m) = mouse.filter(|_| on) else {
-        *last = None;
+    let Some(m) = mouse.filter(|_| set.on) else {
+        *look = Look::default();
         return PadState::default();
     };
-    let (dx, dy) = last.map_or((0, 0), |(x, y)| (m.position_x - x, m.position_y - y));
-    *last = Some((m.position_x, m.position_y));
-    // 25 pixels between two polls push the stick all the way.
-    let stick = |d: i64| (d as f32 * 0.04 * sens).clamp(-1.0, 1.0);
-    let held = |bit: u32| if m.buttons & bit != 0 { 1.0 } else { 0.0 };
+    let (dx, dy, dt) = look
+        .last
+        .map_or((0, 0, 0.0), |(x, y, at)| (m.position_x - x, m.position_y - y, now.duration_since(at).as_secs_f32()));
+    look.last = Some((m.position_x, m.position_y, now));
+    if dt > 0.0 {
+        // Pixels a second, averaged over the smoothing time.
+        let (vx, vy) = (dx as f32 / dt, dy as f32 / dt);
+        let a = if set.smooth_s > 0.0 { 1.0 - (-dt / set.smooth_s).exp() } else { 1.0 };
+        look.speed.0 += a * (vx - look.speed.0);
+        look.speed.1 += a * (vy - look.speed.1);
+    }
+    look_stick(look.speed, set.sens, set.dead, set.invert, m.buttons)
+}
+
+/// The pad for a mouse speed (pixels a second): as before, 25 pixels in 8 ms
+/// push the stick all the way at sensitivity 1; what moves at all is put past
+/// `dead`. Pure, for testing.
+fn look_stick(speed: (f32, f32), sens: f32, dead: f32, invert: f32, buttons: u32) -> PadState {
+    let stick = |v: f32| {
+        let s = (v * 0.008 * 0.04 * sens).clamp(-1.0, 1.0);
+        // Under a hundredth of the stick (a mouse at rest): nothing.
+        if s.abs() < 0.01 { 0.0 } else { s.signum() * (dead + (1.0 - dead) * s.abs()) }
+    };
+    let held = |bit: u32| if buttons & bit != 0 { 1.0 } else { 0.0 };
     PadState {
         left_trigger: held(2),
         right_trigger: held(1),
-        right_x: stick(dx),
-        right_y: -stick(dy) * invert,
+        right_x: stick(speed.0),
+        right_y: -stick(speed.1) * invert,
         ..PadState::default()
+    }
+}
+
+/// [`mouse_look`]'s state: the position and time of the last poll, and the
+/// averaged speed.
+#[derive(Default)]
+struct Look {
+    last: Option<(i64, i64, Instant)>,
+    speed: (f32, f32),
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::look_stick;
+
+    #[test]
+    fn a_slow_mouse_moves_past_the_dead_zone_and_a_still_one_does_not() {
+        let still = look_stick((0.0, 0.0), 2.0, 0.2, 1.0, 0);
+        assert_eq!((still.right_x, still.right_y), (0.0, 0.0));
+        // 2 pixels in 8 ms at sensitivity 2: 0.16 of the stick, put past 0.2.
+        let slow = look_stick((250.0, 0.0), 2.0, 0.2, 1.0, 0);
+        assert!(slow.right_x > 0.3 && slow.right_x < 0.35, "{}", slow.right_x);
+        let fast = look_stick((-1e6, 0.0), 2.0, 0.2, 1.0, 1);
+        assert_eq!((fast.right_x, fast.right_trigger), (-1.0, 1.0));
     }
 }
 
@@ -483,8 +540,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
-    /// The mouse's position at the last poll, for [`mouse_look`].
-    look: Option<(i64, i64)>,
+    /// The mouse's last position and averaged speed, for [`mouse_look`].
+    look: Look,
 }
 
 pub struct Hub {
@@ -532,7 +589,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
-                look: None,
+                look: Look::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -620,7 +677,7 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse_look(&mut self.look, mouse.as_ref()));
+        let stand_in = merged(fallback(&keys), mouse_look(&mut self.look, mouse.as_ref(), Instant::now()));
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
