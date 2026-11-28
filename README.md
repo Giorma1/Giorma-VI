@@ -44,6 +44,11 @@ generation, 720p with DLSS Quality, no crash):
 - [Part 1: prison prologue (9 min)](https://www.youtube.com/watch?v=sAJfiAuPFjY)
 - [Part 2: open world and the Gone Fishing mission (13 min)](https://www.youtube.com/watch?v=I-yNB_StpCM)
 
+Compared with VIctory-NVIDIA as shipped, on the same laptop and the same
+scripted route (2026-11-28): VIctory-Lite 10.2 fps with 76-97% of the picture
+drawn; VIctory-NVIDIA 7.6 fps with 4-17% drawn, the textures waiting for room
+its 3 GB render-target reserve keeps on a 6 GB card.
+
 Other PCs: it should run on any PC with 16 GB of RAM and a 6-8 GB RTX card,
 and the memory settings do no harm on bigger ones, but only the laptop above
 has been tested. Reports are welcome: open an issue with your log and your
@@ -65,8 +70,17 @@ Each is its own commit:
   same frame rate.
 - **Mouse as the camera** (`VICTORY_MOUSE_LOOK=1` with
   `VICTORY_MOUSE_CAPTURE=1`): the title reads only the pad, so the mouse's
-  motion becomes the right stick; left button RT, right button LT.
-  `VICTORY_MOUSE_SENS` (2.0 in the launcher), `VICTORY_MOUSE_INVERT_Y=1`.
+  motion becomes the right stick; left button RT, right button LT. The stick
+  follows the mouse's speed averaged over 60 ms and any motion is put past the
+  dead zone: at 8-10 fps the title reads the pad every 100-120 ms, and the
+  motion of the last 8 ms alone was lost. `VICTORY_MOUSE_SENS`,
+  `VICTORY_MOUSE_INVERT_Y=1`. The launcher now uses upstream's mouse and
+  keyboard (below) and keeps this as the fallback.
+- **foxhound 0.2.0-pre.5** ported (readmet3xt-lab/foxhound, newer than
+  VIctory-NVIDIA's base): textures the card has no room for are made in the
+  PC's memory instead of staying black, fewer copies on the card, THIN bake
+  draws. **Mouse and keyboard** from VIctory-NVIDIA (ItsMK1/VIctory-MnK-patches),
+  keys in `bindings.ini`.
 - **A floor for the stand-in light** (`VICTORY_AMBIENT=<level>+<floor>`, e.g.
   `1.5+0.3`): dark rooms dim instead of black. Off in the launcher.
 - **Window eviction under shared-memory pressure** (`VICTORY_WINDOW_EVICT=1`):
@@ -129,7 +143,24 @@ without diagnostics (no gain seen in 53 minutes of play).
   (`victory.exe warm`); without it most of the world is drawn black while
   hundreds of pipelines compile.
 
-## Quick start
+## Quick start (release zip)
+
+1. Download the zip from [Releases](https://github.com/didgori-1121/VIctory-Lite/releases)
+   and put its files into your own dump's folder, beside `game_scarlett_master.exe`.
+2. Run `Get-NVIDIA-DLSS.cmd` once (NVIDIA's DLSS files from NVIDIA's GitHub,
+   about 70 MB). Without them the game runs at 1080p without DLSS, slower.
+3. Run `Setup-Lite.cmd` once: it translates the game's shaders (a few minutes).
+4. Run `Play-Lite.cmd` and play until the first scene, then close the game.
+5. Run `Setup-Lite.cmd warm` once: it builds every pipeline the game uses (up to
+   an hour; it goes on where it stopped). Without it most of the world is drawn
+   black for minutes while pipelines compile.
+6. Play with `Play-Lite.cmd`.
+
+Keys (`bindings.ini`, change them there): WASD move, mouse camera, left/right
+mouse shoot/aim, Shift sprint, Space jump, F enter vehicle, Ctrl crouch, R
+back, Tab/Q bumpers, Esc menu, F1 settings. An Xbox pad works too.
+
+## Building from source
 
 1. Install Rust (rustup) and Visual Studio's C++ build tools.
 2. Build: `cargo build --locked --profile diag -p victory --features diagnostics`
@@ -158,8 +189,11 @@ and [docs/](docs/).
   most.
 - In the open world the shared GPU memory still reaches 7.0 of 7.4 GB for a
   minute or two while a new area loads; frame rate drops to 3-5 fps then.
-  One 26-minute session so far: longer play and faster driving are not yet
-  measured.
+- Busy places (the houses by the docks: 6,000-12,000 draws a frame) run at
+  5-9 fps, and walls in shade are dark: the stand-in for the ray-traced light
+  does not reach them (`VICTORY_AMBIENT=1.5+0.3` lifts the shade a little).
+- Now and then a stretched shape flickers for a frame (geometry read a moment
+  early or late); being looked into.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
 - The title's 64-lane compute programs now run on NVIDIA's 32-lane waves
   (upstream, 2026-11-28): no pipeline is refused any more on the RTX 2060.

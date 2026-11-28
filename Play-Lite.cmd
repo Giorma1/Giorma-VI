@@ -1,22 +1,25 @@
 @echo off
 setlocal EnableExtensions
 rem VIctory-Lite launcher: settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
-rem See README.md, "VIctory-Lite". Usage:
-rem   Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
-rem   or set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
-rem Build first: cargo build --locked --profile diag -p victory --features diagnostics
+rem See README.md, "VIctory-Lite". Usage, any of:
+rem   - put this folder's files into your own dump's folder (beside game_scarlett_master.exe) and run it
+rem   - Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
+rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
+rem First time: Setup-Lite.cmd (shaders), play once to the first scene, then Setup-Lite.cmd warm.
 
 set "root=%~dp0"
-set "exe=%root%target\diag\victory.exe"
+set "exe=%root%victory.exe"
+if not exist "%exe%" set "exe=%root%target\diag\victory.exe"
 if not exist "%exe%" set "exe=%root%target\release\victory.exe"
 if not exist "%exe%" (
-  echo Not built yet. Run: cargo build --locked --profile diag -p victory --features diagnostics
+  echo victory.exe not found. Use the release zip, or build: cargo build --locked --release -p victory
   pause & exit /b 1
 )
 set "game=%~1"
 if not defined game if defined VICTORY_GAME_DIR set "game=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
+if not defined game if exist "%root%game_scarlett_master.exe" set "game=%root%game_scarlett_master.exe"
 if not defined game (
-  echo Pass the path of your own dump's game_scarlett_master.exe, or set VICTORY_GAME_DIR.
+  echo Put these files beside your own dump's game_scarlett_master.exe, pass its path, or set VICTORY_GAME_DIR.
   pause & exit /b 2
 )
 if not exist "%game%" ( echo Not found: %game% & pause & exit /b 2 )
@@ -69,7 +72,8 @@ set "VICTORY_BUDGET_PACK=1"
 rem ---- VIctory-Lite: low memory (16 GB RAM, 6 GB VRAM) ----
 rem Pipeline compilers not starved on 6-core CPUs
 set "VICTORY_PIPELINE_LOWEST=0"
-rem Smaller copies of title memory: 512 KB windows, tails for windows without a length
+rem Smaller copies of title memory: 64 KB windows (the open world ran the shared memory out at 512),
+rem tails for windows without a length
 set "VICTORY_WINDOW_KB=64"
 set "VICTORY_WINDOW_TAILS=1"
 rem Under shared-memory pressure (85% of its budget), idle windows' slots are put back to null so the
