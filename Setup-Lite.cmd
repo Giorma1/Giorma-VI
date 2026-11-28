@@ -3,7 +3,7 @@ setlocal EnableExtensions
 rem VIctory-Lite first-time setup, in two steps:
 rem   1. Setup-Lite.cmd        translates the game's shaders (a few minutes)
 rem   2. play once with Play-Lite.cmd until the first scene, close the game, then
-rem      Setup-Lite.cmd warm   builds every pipeline the game uses (up to an hour; it goes on
+rem      Build-Pipelines.cmd  builds every pipeline the game uses (up to an hour; it goes on
 rem                            where it stopped if you close it). Without this, most of the world
 rem                            is drawn black for minutes while pipelines compile.
 rem The game is found as Play-Lite.cmd finds it: beside these files, VICTORY_GAME_DIR, or the
@@ -39,7 +39,7 @@ if /i "%~1"=="warm" (
   "%exe%" shaders "%gamedir%shaders.rpf" --jobs %jobs%
   echo.
   echo Done. Now play once with Play-Lite.cmd until the first scene, close it, and run:
-  echo   Setup-Lite.cmd warm
+  echo   Build-Pipelines.cmd
 )
 set "rc=%errorlevel%"
 popd

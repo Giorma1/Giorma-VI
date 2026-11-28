@@ -5,7 +5,7 @@ rem See README.md, "VIctory-Lite". Usage, any of:
 rem   - put this folder's files into your own dump's folder (beside game_scarlett_master.exe) and run it
 rem   - Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
 rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
-rem First time: Setup-Lite.cmd (shaders), play once to the first scene, then Setup-Lite.cmd warm.
+rem First time: Setup-Lite.cmd (shaders), play once to the first scene, then Build-Pipelines.cmd.
 
 set "root=%~dp0"
 set "exe=%root%victory.exe"

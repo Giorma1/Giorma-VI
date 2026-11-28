@@ -151,7 +151,7 @@ without diagnostics (no gain seen in 53 minutes of play).
    about 70 MB). Without them the game runs at 1080p without DLSS, slower.
 3. Run `Setup-Lite.cmd` once: it translates the game's shaders (a few minutes).
 4. Run `Play-Lite.cmd` and play until the first scene, then close the game.
-5. Run `Setup-Lite.cmd warm` once: it builds every pipeline the game uses (up to
+5. Run `Build-Pipelines.cmd` once: it builds every pipeline the game uses (up to
    an hour; it goes on where it stopped). Without it most of the world is drawn
    black for minutes while pipelines compile.
 6. Play with `Play-Lite.cmd`.
