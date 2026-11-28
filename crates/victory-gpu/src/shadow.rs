@@ -3272,6 +3272,162 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    #[cfg(windows)]
+    window_evict(crate::host::ram_idle_ms(crate::host::available_physical_ram()), IDLE_FRAMES);
+}
+
+// Local change (VIctory-Lite): window eviction under shared-memory pressure,
+// after the slot eviction of textures (`crate::resource::slot_evict`, memory
+// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).
+//
+// A window a title slot shows stays as long as the slot does: the sweep above
+// lets go only of windows no slot shows, and a slot shows its window until the
+// title writes it again. In the open world on a 16 GB PC the windows grew to
+// 5 GB, the PC's memory shared with the card (half of the RAM, 7.4 GB) ran
+// over its budget, and the device was lost or the title stopped (12-13
+// minutes in). Under pressure, idle windows shown only by slots a draw makes
+// again by itself when it reads them through a table have those slots put
+// back to null; the sweep then lets the window go once nothing else holds it,
+// and the draw that reads the slot again makes the slot and the window anew.
+
+/// `VICTORY_WINDOW_EVICT=1` (off unless set): the lines of the shared
+/// memory's use, in percent of its budget, above which eviction starts
+/// (`VICTORY_WINDOW_EVICT_PERCENT`, 85, 50 to 97) and under which it stops
+/// (`VICTORY_WINDOW_EVICT_LOW_PERCENT`, the high one less 10), and the most
+/// bytes of windows whose slots are put back a pass
+/// (`VICTORY_WINDOW_EVICT_MB`, 256, 16 to 2048).
+#[cfg(windows)]
+fn window_evict_settings() -> Option<(u64, u64, u64)> {
+    static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        std::env::var("VICTORY_WINDOW_EVICT").is_ok_and(|v| v == "1").then(|| {
+            let high = num("VICTORY_WINDOW_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
+            let low = num("VICTORY_WINDOW_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
+            (high, low, num("VICTORY_WINDOW_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
+        })
+    })
+}
+
+/// Since the start: windows whose slots were put back, their bytes, the
+/// slots, and the passes that found the shared memory over its line.
+pub(crate) static WINDOW_EVICT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What a pass does with the shared memory's `used` bytes of `budget`:
+/// whether eviction is on from here and how many bytes to take now (it
+/// starts over `high` percent and takes the excess over `low`, at most
+/// `cap`, until it is under `low`).
+fn window_plan(evicting: bool, budget: u64, used: u64, high: u64, low: u64, cap: u64) -> (bool, u64) {
+    if !evicting && used <= budget / 100 * high {
+        return (false, 0);
+    }
+    match used.saturating_sub(budget / 100 * low) {
+        0 => (false, 0),
+        need => (true, need.min(cap)),
+    }
+}
+
+#[cfg(windows)]
+fn window_evict(idle_ms: u64, frames: u64) {
+    let Some((high, low, cap)) = window_evict_settings() else {
+        return;
+    };
+    let Some([_, _, budget, used]) = host().and_then(|h| h.video_memory()) else {
+        return;
+    };
+    static RING: Mutex<std::collections::VecDeque<(u64, u64)>> = Mutex::new(std::collections::VecDeque::new());
+    let now_ms = crate::host::now_ms();
+    let frame = crate::frame::current();
+    let cutoff = {
+        let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
+            ring.push_back((frame, now_ms));
+        }
+        while ring.len() > 120 {
+            ring.pop_front();
+        }
+        let at = now_ms.saturating_sub(idle_ms);
+        ring.iter().rev().find(|&&(_, ms)| ms <= at).map(|&(f, _)| f)
+    };
+    static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (on, need) = window_plan(EVICTING.load(Ordering::Relaxed), budget, used, high, low, cap);
+    EVICTING.store(on, Ordering::Relaxed);
+    if need == 0 {
+        return;
+    }
+    WINDOW_EVICT[3].fetch_add(1, Ordering::Relaxed);
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    // Idle windows shown by a slot (the buffer has a holder besides the
+    // copy): (buffer as raw, last use, bytes), each window once.
+    let mut copies: Vec<(usize, u64, u64)> = Vec::new();
+    let mut raws = std::collections::HashMap::new();
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        for s in map.values() {
+            if !seen.insert(Arc::as_ptr(s) as usize) {
+                continue;
+            }
+            let stamp = s.used.load(Ordering::Relaxed);
+            if stamp == 0 || !crate::host::long_ago(stamp, idle_ms, frames) || crate::host::references(&s.buffer) < 2 {
+                continue;
+            }
+            let raw = windows::core::Interface::as_raw(&s.buffer) as usize;
+            raws.insert(raw, raw);
+            copies.push((raw, stamp & 0xffff_ffff, s.len));
+        }
+    }
+    if copies.is_empty() {
+        return;
+    }
+    let (slots, _, _) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    copies.retain(|&(raw, ..)| slots.contains_key(&raw));
+    copies.sort_by_key(|&(_, stamp, _)| stamp);
+    let (mut n, mut bytes, mut reset) = (0u64, 0u64, 0u64);
+    for (raw, _, len) in copies {
+        if bytes >= need {
+            break;
+        }
+        let made = crate::descriptor::unmake_slots(&slots[&raw]);
+        if made > 0 {
+            reset += made;
+            n += 1;
+            bytes += len;
+        }
+    }
+    WINDOW_EVICT[0].fetch_add(n, Ordering::Relaxed);
+    WINDOW_EVICT[1].fetch_add(bytes, Ordering::Relaxed);
+    WINDOW_EVICT[2].fetch_add(reset, Ordering::Relaxed);
+    if n > 0 {
+        tracing::info!(
+            windows = n,
+            mb = bytes >> 20,
+            slots = reset,
+            shared_used_mb = used >> 20,
+            shared_budget_mb = budget >> 20,
+            "window eviction (VICTORY_WINDOW_EVICT=1): idle windows' slots put back to null under shared-memory pressure"
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_evict_tests {
+    use super::window_plan;
+    const M: u64 = 1 << 20;
+
+    #[test]
+    fn starts_over_the_high_line_and_stops_under_the_low_one() {
+        // Under the high line and not evicting: nothing.
+        assert_eq!(window_plan(false, 1000 * M, 840 * M, 85, 75, 256 * M), (false, 0));
+        // Over it: the excess over the low line, capped.
+        assert_eq!(window_plan(false, 1000 * M, 900 * M, 85, 75, 256 * M), (true, 150 * M));
+        assert_eq!(window_plan(false, 1000 * M, 990 * M, 85, 75, 100 * M), (true, 100 * M));
+        // Evicting goes on under the high line until under the low one.
+        assert_eq!(window_plan(true, 1000 * M, 800 * M, 85, 75, 256 * M), (true, 50 * M));
+        assert_eq!(window_plan(true, 1000 * M, 740 * M, 85, 75, 256 * M), (false, 0));
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

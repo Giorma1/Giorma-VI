@@ -1639,6 +1639,33 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32)]) -> u64 {
     n
 }
 
+/// Local change (VIctory-Lite, `VICTORY_WINDOW_EVICT=1`, `crate::shadow`):
+/// puts title slots back to null, as [`evict_slots`] does for a texture's,
+/// without waiting for a copy: the slots ([`evictable_slots`] chose them)
+/// are ones a draw makes again by itself when it reads them through a
+/// table, and the copy they showed, a window of title memory, is made
+/// again then. Returns how many were made.
+#[cfg(windows)]
+pub(crate) fn unmake_slots(slots: &[(usize, u32)]) -> u64 {
+    let mut n = 0;
+    for &(at, index) in slots {
+        // (The heap stays while the lock is held: `mirror`.)
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        if !heaps.iter().any(|&(_, _, h)| h == at) {
+            continue;
+        }
+        // SAFETY: a registered heap, live while the lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if host.texture_slot_evicted(index) {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
