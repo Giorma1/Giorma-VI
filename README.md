@@ -29,7 +29,7 @@ profile, `Play-Lite.cmd` (720p output, DLSS Quality).
 | Prison scene, once loaded | **10-12 fps** (85-105 ms a frame) |
 | First 2-4 minutes of a new scene (textures streaming) | 3-9 fps |
 | Open world | runs at 2-4 fps; not tuned yet |
-| Stability | no crash in 5-15 minute test runs in the prison; in the open world a crash after about 12 minutes on the previous base (shared GPU memory full), being tested on the current one |
+| Stability | **20 minutes without a crash** in the prologue (scripted run, 9-11 fps throughout, memory steady at 17.6-18.1 GB); in the open world a crash after 12-13 minutes when the shared GPU memory ran full, which `VICTORY_WINDOW_EVICT` is meant to prevent (being tested there) |
 | Card memory (budget 5,187 MB) | peak 4.75 GB |
 | Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 6.1 GB peak in the prison; reached 7.7 GB in the open world on the previous base |
 | Memory the emulator holds | 17.5 GB in the prison (19.3 GB before upstream's memory stack) |
@@ -63,6 +63,16 @@ Each is its own commit:
   `VICTORY_MOUSE_SENS` (2.0 in the launcher), `VICTORY_MOUSE_INVERT_Y=1`.
 - **A floor for the stand-in light** (`VICTORY_AMBIENT=<level>+<floor>`, e.g.
   `1.5+0.3`): dark rooms dim instead of black. Off in the launcher.
+- **Window eviction under shared-memory pressure** (`VICTORY_WINDOW_EVICT=1`):
+  the copies of title memory a slot shows stayed as long as the slot did, and
+  in the open world they grew to 5 GB until the PC's memory shared with the
+  card ran out. Over 85% of its budget, idle windows shown only by slots a
+  draw makes again by itself get those slots put back to null, as upstream's
+  slot eviction does for textures; the window then goes and is made anew if
+  read again. Forced at 60% for 8 minutes: no crash, no picture fault, same
+  frame rate.
+- **A larger window** (`VICTORY_WINDOW_SCALE=2`): the 720p output in a
+  2560x1440 window; the picture is stretched, the render size stays.
 
 ### Settings
 
