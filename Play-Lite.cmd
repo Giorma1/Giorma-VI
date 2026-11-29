@@ -76,6 +76,10 @@ rem Smaller copies of title memory: 64 KB windows (the open world ran the shared
 rem tails for windows without a length
 set "VICTORY_WINDOW_KB=64"
 set "VICTORY_WINDOW_TAILS=1"
+rem A view without a length reads 512 KB past its 4 MB window (upstream's reach, 2 MB there):
+rem meshes whose streams began near a window's end read zeros and drew stretched triangles.
+rem 2 MB ran the shared GPU memory out on 16 GB; 512 KB costs about 0.5 GB.
+set "VICTORY_WINDOW_REACH_KB=512"
 rem Under shared-memory pressure (85% of its budget), idle windows' slots are put back to null so the
 rem windows can go (local change; the open world grew them to 5 GB and ran the shared memory out)
 set "VICTORY_WINDOW_EVICT=1"

@@ -17,7 +17,7 @@ kept close to it, see [Credits](#credits).
 This repository holds **no game files**. You need your own copy; see
 [docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-11-28)
+## Status (2026-11-29)
 
 Measured on one laptop, Windows 11: Intel i7-10750H (6 cores), **NVIDIA RTX 2060
 Mobile 6 GB** with Intel UHD (Optimus), **16 GB RAM**, NVMe SSD. Series S
@@ -81,6 +81,20 @@ Each is its own commit:
   PC's memory instead of staying black, fewer copies on the card, THIN bake
   draws. **Mouse and keyboard** from VIctory-NVIDIA (ItsMK1/VIctory-MnK-patches),
   keys in `bindings.ini`.
+- **VIctory-NVIDIA's shader translator** (2026-11-29, 72 shader fixes: quad
+  reads in divergent flow, whole-wave sections, constant tables, the trees'
+  instance culling that showed trees and bushes only up close) and its
+  **window reach** at 512 KB (`VICTORY_WINDOW_REACH_KB=512`, 2 MB upstream): a
+  mesh bound without a length whose streams began near the end of its window
+  read zeros and drew triangles stretched to its origin, the flickering
+  shapes. Upstream's whole update was tried too: on 16 GB it held about
+  2.3 GB more shared GPU memory and lost the device in 3 of 4 runs, so only
+  these parts are taken. Same scene, same frame rate as before (6.8 -> 6.9
+  fps), 0.5 GB more shared memory; 21 minutes walking without a crash, peak
+  6.1 of 7.4 GB.
+- **foxhound v0.8's write faults** (`VICTORY_FAULT_ASK`, `VICTORY_PLANE_PIN`):
+  faults no longer ask Windows whether a block another thread opens is
+  writable.
 - **A floor for the stand-in light** (`VICTORY_AMBIENT=<level>+<floor>`, e.g.
   `1.5+0.3`): dark rooms dim instead of black. Off in the launcher.
 - **Window eviction under shared-memory pressure** (`VICTORY_WINDOW_EVICT=1`):
@@ -192,8 +206,8 @@ and [docs/](docs/).
 - Busy places (the houses by the docks: 6,000-12,000 draws a frame) run at
   5-9 fps, and walls in shade are dark: the stand-in for the ray-traced light
   does not reach them (`VICTORY_AMBIENT=1.5+0.3` lifts the shade a little).
-- Now and then a stretched shape flickers for a frame (geometry read a moment
-  early or late); being looked into.
+- Stretched shapes: the window reach fixes most; a mesh whose streams lie
+  more than 512 KB past its window can still show one for a frame.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
 - The title's 64-lane compute programs now run on NVIDIA's 32-lane waves
   (upstream, 2026-11-28): no pipeline is refused any more on the RTX 2060.
