@@ -46,7 +46,12 @@ set "VICTORY_SOFT_VIEWS=copies"
 set "VICTORY_RIPE_BLOCKS=0"
 set "VICTORY_TEXTURE_NO_WAIT=1"
 set "VICTORY_TEXTURE_CATCHUP=0"
-set "VICTORY_TEXTURE_STAGE_MS=16"
+rem Texture uploads: 80 ms a pass (16 in the base settings; 250 the emulator's default). At 16 the
+rem open world uploaded 3,000-4,500 textures a minute and walls stayed black for 10+ minutes; at 80,
+rem 4,000 left waiting after 4 minutes instead of 24,000, fps 5.2 -> 6.7, shared memory 6.0 of 7.4 GB.
+set "VICTORY_TEXTURE_STAGE_MS=80"
+rem Textures the card has no room for go to the PC's memory while shared memory is under 85%
+set "VICTORY_TEXTURES_IN_PC_PERCENT=85"
 set "VICTORY_LEVELS_ON_DEMAND=0"
 set "VICTORY_PRELUDE_UPLOADS=1"
 set "VICTORY_SHOW_NEW_LATER=1"

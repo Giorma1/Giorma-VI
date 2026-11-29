@@ -2996,7 +2996,20 @@ pub(crate) fn textures_in_pc() -> bool {
 /// `memory` as [`crate::host::Host::video_memory`] gives it.
 #[cfg(windows)]
 pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
-    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
+    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 100 * pc_room_percent())
+}
+
+/// Local change (VIctory-Lite): the line [`pc_room`] keeps under, in percent
+/// of the shared memory's budget (`VICTORY_TEXTURES_IN_PC_PERCENT`, 75 as
+/// foxhound has it, 50 to 90). On 16 GB the budget is 7.4 GB and the open
+/// world holds 5.1 to 5.5 GB of it with the window reach: at 75 no texture
+/// went to the PC's memory and 15,000 waited, the walls black, for minutes.
+#[cfg(windows)]
+fn pc_room_percent() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURES_IN_PC_PERCENT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(75).clamp(50, 90)
+    })
 }
 
 #[cfg(windows)]
