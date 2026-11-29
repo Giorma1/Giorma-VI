@@ -47,10 +47,9 @@ set "VICTORY_RIPE_BLOCKS=0"
 set "VICTORY_TEXTURE_NO_WAIT=1"
 set "VICTORY_TEXTURE_CATCHUP=0"
 rem Texture uploads: 80 ms a pass (16 in the base settings; 250 the emulator's default). At 16 the
-rem open world uploaded 3,000-4,500 textures a minute and walls stayed black for 10+ minutes. 80 loaded
-rem six times faster but loading a save in game ran the shared memory to its limit (7.39 of 7.42 GB); 48
-rem loads about twice as fast as 16 (8,000 left waiting after 6 minutes instead of 20,000).
-set "VICTORY_TEXTURE_STAGE_MS=16"
+rem open world uploaded 3,000-4,500 textures a minute and walls stayed black for 10+ minutes; at 80,
+rem 4,000 left waiting after 4 minutes instead of 24,000, fps 5.2 -> 6.7, shared memory 6.0 of 7.4 GB.
+set "VICTORY_TEXTURE_STAGE_MS=80"
 rem Textures the card has no room for go to the PC's memory while shared memory is under 75%
 set "VICTORY_TEXTURES_IN_PC_PERCENT=75"
 set "VICTORY_LEVELS_ON_DEMAND=0"
@@ -112,18 +111,42 @@ if exist "%root%bindings.ini" (
 )
 if not defined VICTORY_MOUSE_SENS set "VICTORY_MOUSE_SENS=3.0"
 
-rem DLSS Quality at 720p output (853x480 -> 1280x720): needs NVIDIA's Streamline DLLs
-rem (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA's GitHub). Without them: 1080p, no DLSS
-rem (the title's FSR4 refuses 720p).
+rem ---- The F1 menu ----
+rem What it saves (victory-settings.txt beside this file) goes over the settings above; an empty
+rem value unsets a switch. "SAVE AND RESTART" in F1 starts this launcher again. Its own choices:
+rem DLSS, the picture size, the frame-rate cap and the console.
+set "VICTORY_MENU_FILE=%root%victory-settings.txt"
+if exist "%VICTORY_MENU_FILE%" for /f "usebackq eol=# tokens=1,* delims==" %%a in ("%VICTORY_MENU_FILE%") do set "%%a=%%b"
+if not defined VICTORY_MENU_DLSS set "VICTORY_MENU_DLSS=quality"
+if not defined VICTORY_MENU_S_RES set "VICTORY_MENU_S_RES=720"
+if not defined VICTORY_MENU_CONSOLE set "VICTORY_MENU_CONSOLE=series-s"
+if not defined VICTORY_MENU_FPS set "VICTORY_MENU_FPS=1000"
+rem Frame generation needs an RTX 40/50 (DLSS) or AMD's FSR 3 files: not set up by this launcher.
+set "VICTORY_MENU_FRAMEGEN=0"
+set "VICTORY_MENU_PLAY=%~f0"
+set "VICTORY_MENU_ARGS='%game%'"
+
+rem DLSS (quality at a 720p picture: 853x480 -> 1280x720) needs NVIDIA's Streamline DLLs
+rem (Get-NVIDIA-DLSS.cmd fetches them from NVIDIA's GitHub). Without them, or with DLSS off in F1:
+rem 1080p (the title's own FSR takes no smaller picture on the Series S profile).
 if not defined VICTORY_STREAMLINE_DIR set "VICTORY_STREAMLINE_DIR=%root%nvidia-sdk\Streamline\bin\x64"
-if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
-  set "VICTORY_DLSS=1"
-  if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=quality"
-  if not defined VICTORY_OUTPUT set "VICTORY_OUTPUT=1280x720"
-) else (
-  echo No DLSS files in "%VICTORY_STREAMLINE_DIR%": running at 1080p without DLSS.
-  echo Run Get-NVIDIA-DLSS.cmd once for DLSS and the 720p mode.
+set "VICTORY_DLSS=0"
+if /i not "%VICTORY_MENU_DLSS%"=="off" if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" set "VICTORY_DLSS=1"
+if "%VICTORY_DLSS%"=="0" if /i not "%VICTORY_MENU_DLSS%"=="off" echo No DLSS files in "%VICTORY_STREAMLINE_DIR%": 1080p without DLSS. Run Get-NVIDIA-DLSS.cmd once.
+if "%VICTORY_DLSS%"=="1" set "VICTORY_DLSS_MODE=%VICTORY_MENU_DLSS%"
+if "%VICTORY_DLSS%"=="0" set "VICTORY_MENU_DLSS=off"
+if "%VICTORY_DLSS%"=="0" set "VICTORY_MENU_S_RES=1080"
+rem The picture size (F1: SERIES S PICTURE); 1080 is the title's own.
+set "VICTORY_OUTPUT="
+if /i "%VICTORY_MENU_CONSOLE%"=="series-s" (
+  if "%VICTORY_MENU_S_RES%"=="720" set "VICTORY_OUTPUT=1280x720"
+  if "%VICTORY_MENU_S_RES%"=="626" set "VICTORY_OUTPUT=1113x626"
+  if "%VICTORY_MENU_S_RES%"=="540" set "VICTORY_OUTPUT=960x540"
 )
+rem The frame-rate cap (F1: FRAME RATE CAP; 1000: none, the title keeps its own 30).
+set "VICTORY_FRAME_INTERVAL_US="
+if not "%VICTORY_MENU_FPS%"=="1000" set /a VICTORY_FRAME_INTERVAL_US=1000000/%VICTORY_MENU_FPS%
+echo Picture: %VICTORY_MENU_S_RES%p, DLSS %VICTORY_MENU_DLSS%, console %VICTORY_MENU_CONSOLE% (change them in the game with F1)
 
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
 set "VICTORY_D3D12_DRED=light"
@@ -136,7 +159,7 @@ if not exist "%root%logs" mkdir "%root%logs"
 set "log=%root%logs\lite-%stamp%.log"
 echo Logging to "%log%" ...
 pushd "%root%"
-"%exe%" run "%game%" --console series-s --execute > "%log%" 2>&1
+"%exe%" run "%game%" --console %VICTORY_MENU_CONSOLE% --execute > "%log%" 2>&1
 set "rc=%errorlevel%"
 popd
 echo.
