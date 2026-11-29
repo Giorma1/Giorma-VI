@@ -32,6 +32,9 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 6],
     sensitivity: f32,
+    /// Local change (VIctory-Lite): keys that switch the driving layout on
+    /// and off (`DriveToggle`).
+    drive: Vec<u8>,
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -71,6 +74,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         buttons: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
+        drive: Vec::new(),
     };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -93,6 +97,10 @@ fn parse(file: &str) -> Result<Bindings, String> {
             .split(',')
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
+        if out.eq_ignore_ascii_case("DriveToggle") {
+            b.drive.extend(keys);
+            continue;
+        }
         if let Some((_, bit)) = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
@@ -220,6 +228,21 @@ impl Mouse {
         }
     }
 }
+/// Whether the driving layout is on: flipped each time a `DriveToggle` key
+/// goes down (`down`: one is held now).
+fn drive_toggled(down: bool) -> bool {
+    use std::sync::atomic::AtomicBool;
+    static ON: AtomicBool = AtomicBool::new(false);
+    static HELD: AtomicBool = AtomicBool::new(false);
+    if down && !HELD.swap(true, Relaxed) {
+        let on = !ON.fetch_xor(true, Relaxed);
+        tracing::info!(on, "mouse and keyboard: driving layout (W accelerates, S brakes)");
+    } else if !down {
+        HELD.store(false, Relaxed);
+    }
+    ON.load(Relaxed)
+}
+
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
@@ -261,16 +284,23 @@ pub(super) fn sample() -> Option<PadState> {
         .axes
         .each_ref()
         .map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
+    // Local change (VIctory-Lite): the title drives with the triggers (RT
+    // accelerates, LT brakes and reverses) and cannot be asked whether the
+    // player sits in a vehicle, so a key switches the layout: while it is on,
+    // MoveUp and MoveDown press RT and LT instead of the stick.
+    let driving = drive_toggled(b.drive.iter().copied().any(held));
+    let (move_up, move_down) = if driving { (0.0, 0.0) } else { (axes[5], axes[4]) };
+    let (rt, lt) = if driving { (axes[1].max(axes[5]), axes[0].max(axes[4])) } else { (axes[1], axes[0]) };
     Some(PadState {
         buttons: b
             .buttons
             .iter()
             .filter(|(vk, _)| held(*vk))
             .fold(0, |v, (_, bit)| v | bit),
-        left_trigger: axes[0],
-        right_trigger: axes[1],
+        left_trigger: lt,
+        right_trigger: rt,
         left_x: axes[3] - axes[2],
-        left_y: axes[5] - axes[4],
+        left_y: move_up - move_down,
         right_x: m.stick[0],
         right_y: m.stick[1],
     })
