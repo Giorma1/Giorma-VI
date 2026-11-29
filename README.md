@@ -105,6 +105,15 @@ Each is its own commit:
   Tab holster, C look behind, M map. The title drives with the triggers, so
   **V switches to a driving layout** where W accelerates and S brakes/reverses
   (`DriveToggle` in `bindings.ini`).
+- **The F1 menu works with `Play-Lite.cmd`**: the menu saved its choices to
+  a file no launcher of ours read. `Play-Lite.cmd` now applies it at every
+  start, maps its DLSS, picture size, frame-rate cap and frame generation,
+  and SAVE AND RESTART starts it again. The picture sizes are the title's
+  own (the patch refuses others).
+- **Texture uploads 80 ms a pass** (16 in the base settings): the open world
+  fills in about six times faster (4,000 textures left after 4 minutes
+  instead of 24,000), and the frame rate goes up (5.2 -> 6.7 fps in a busy
+  scene), shared memory 6.0 of 7.4 GB.
 - **`VICTORY_TEXTURES_IN_PC_PERCENT`**: the line of shared GPU memory under
   which textures the card has no room for go to the PC's memory (75 as
   foxhound has it).
@@ -189,7 +198,15 @@ interact/enter vehicle, Q cover, Tab holster, C look behind, M map, Esc pause,
 F1 settings. **In a vehicle press V**: W accelerates, S brakes and reverses
 (press V again on foot). An Xbox pad works too.
 
-**Do not load a save from the pause menu**: the game starts in your latest
+**F1 menu** (in the game): DLSS (Quality, Balanced, Performance, DLAA, off),
+the picture size (1280x720, 1664x936, 1920x1080), the frame-rate cap,
+fullscreen, the light estimate and the other switches. Left/Right change a
+line; SAVE AND RESTART starts the game again with them (the picture size
+cannot change while the game runs). What F1 saves is in
+`victory-settings.txt` beside `Play-Lite.cmd`; delete it to go back to the
+defaults.
+
+**Do not load a save from the pause menu or start a new game from it**: the game starts in your latest
 save; loading another one while a world is loaded loses the GPU (see Known
 issues).
 
@@ -217,7 +234,7 @@ and [docs/](docs/).
 
 ## Known issues
 
-- **Loading a save from the pause menu crashes** (the device is lost), in
+- **Loading a save from the pause menu, or starting a new game from it, crashes** (the device is lost), in
   every VIctory build tested, VIctory-NVIDIA as shipped too: the GPU reads the
   old world's memory after it was freed (a page fault "inside freed" in the
   crash data). Start the game in the save you want instead (it starts in the
@@ -228,11 +245,11 @@ and [docs/](docs/).
 - In the open world the shared GPU memory still reaches 7.0 of 7.4 GB for a
   minute or two while a new area loads; frame rate drops to 3-5 fps then.
 - Busy places (the houses by the docks: 6,000-12,000 draws a frame) run at
-  5-9 fps, and the open world takes about 10 minutes to load every texture
-  (3,000-4,500 a minute at `VICTORY_TEXTURE_STAGE_MS=16`; 48 and 80 load two
-  to six times faster but made loading frames long enough for Windows to reset
-  the GPU on this laptop). Walls in shade and nights are dark: the stand-in
-  for the ray-traced light does not reach them.
+  5-9 fps. Walls in shade and nights are dark: the stand-in for the
+  ray-traced light does not reach them.
+- Frame generation (F1, RTX 20/30 with MFG UNLOCKER) is not tested here: at
+  8-10 real frames a second it shows more frames but answers no faster, and
+  it takes 1.5-2 GB of a 6 GB card.
 - Stretched shapes: the window reach fixes most; a mesh whose streams lie
   more than 512 KB past its window can still show one for a frame.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
