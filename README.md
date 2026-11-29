@@ -107,7 +107,7 @@ Each is its own commit:
   (`DriveToggle` in `bindings.ini`).
 - **The F1 menu works with `Play-Lite.cmd`**: the menu saved its choices to
   a file no launcher of ours read. `Play-Lite.cmd` now applies it at every
-  start, maps its DLSS, picture size, frame-rate cap and frame generation,
+  start, maps its DLSS, picture size and frame-rate cap,
   and SAVE AND RESTART starts it again. The picture sizes are the title's
   own (the patch refuses others).
 - **Texture uploads 80 ms a pass** (16 in the base settings): the open world
@@ -247,9 +247,8 @@ and [docs/](docs/).
 - Busy places (the houses by the docks: 6,000-12,000 draws a frame) run at
   5-9 fps. Walls in shade and nights are dark: the stand-in for the
   ray-traced light does not reach them.
-- Frame generation (F1, RTX 20/30 with MFG UNLOCKER) is not tested here: at
-  8-10 real frames a second it shows more frames but answers no faster, and
-  it takes 1.5-2 GB of a 6 GB card.
+- No frame generation: DLSS's needs an RTX 40/50, and MFG Unlocker (F1) did
+  not start it on the RTX 2060 here.
 - Stretched shapes: the window reach fixes most; a mesh whose streams lie
   more than 512 KB past its window can still show one for a frame.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.

@@ -64,7 +64,9 @@ set "VICTORY_SPANS_QUICK=1"
 set "VICTORY_SYNC_FINE=1"
 set "VICTORY_HEAP_SYNC_AT_SUBMIT=1"
 set "VICTORY_AMBIENT_AIR=1.5"
-set "VICTORY_AMBIENT_SPECULAR=1"
+rem The stand-in's reflection estimate off, as upstream has it since 2026-11-28: it took garbage colours
+rem (vehicles green or purple, white and coloured dots on car paint). F1: REFLECTION ESTIMATE turns it on.
+set "VICTORY_AMBIENT_SPECULAR="
 set "VICTORY_EARLY_DEPTH=1"
 set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
 set "VICTORY_PIPELINE_BOOK=1"
@@ -123,7 +125,6 @@ if "%VICTORY_MENU_S_RES%"=="626" set "VICTORY_MENU_S_RES=720"
 if "%VICTORY_MENU_S_RES%"=="540" set "VICTORY_MENU_S_RES=720"
 if not defined VICTORY_MENU_CONSOLE set "VICTORY_MENU_CONSOLE=series-s"
 if not defined VICTORY_MENU_FPS set "VICTORY_MENU_FPS=1000"
-if not defined VICTORY_MENU_FRAMEGEN set "VICTORY_MENU_FRAMEGEN=0"
 set "VICTORY_MENU_PLAY=%~f0"
 set "VICTORY_MENU_ARGS='%game%'"
 
@@ -136,14 +137,10 @@ if /i not "%VICTORY_MENU_DLSS%"=="off" if exist "%VICTORY_STREAMLINE_DIR%\sl.int
 if "%VICTORY_DLSS%"=="0" if /i not "%VICTORY_MENU_DLSS%"=="off" echo No DLSS files in "%VICTORY_STREAMLINE_DIR%": 1080p without DLSS. Run Get-NVIDIA-DLSS.cmd once.
 if "%VICTORY_DLSS%"=="1" set "VICTORY_DLSS_MODE=%VICTORY_MENU_DLSS%"
 if "%VICTORY_DLSS%"=="0" set "VICTORY_MENU_DLSS=off"
-rem DLSS Frame Generation (F1: FRAME GENERATION 2X to 6X), with DLSS only. RTX 40/50 cards, or RTX 20/30
-rem with MFG UNLOCKER on in F1 (a mod of someone else's: scripts\get-mfg-unlocker.ps1 fetches it).
-rem It takes 1.5-2 GB of the card: textures are left four fifths of the card instead of nine tenths.
+rem Frame generation: DLSS's needs an RTX 40/50, and MFG Unlocker did not start it on an RTX 2060
+rem with this launcher; off.
 set "VICTORY_FRAMEGEN="
-if "%VICTORY_DLSS%"=="1" if not "%VICTORY_MENU_FRAMEGEN%"=="0" set "VICTORY_FRAMEGEN=1"
-if "%VICTORY_FRAMEGEN%"=="1" set "VICTORY_FRAMEGEN_X=%VICTORY_MENU_FRAMEGEN%"
-if "%VICTORY_FRAMEGEN%"=="1" set "VICTORY_TEXTURE_ROOM_PERCENT=80"
-if not "%VICTORY_FRAMEGEN%"=="1" set "VICTORY_MENU_FRAMEGEN=0"
+set "VICTORY_MENU_FRAMEGEN=0"
 if "%VICTORY_DLSS%"=="0" set "VICTORY_MENU_S_RES=1080"
 rem The picture size (F1: SERIES S PICTURE): the title's own modes 1280x720, 1664x936, 1920x1080 (its own);
 rem any other is refused by the resolution patch. An older file's 626 or 540 runs at 720.
