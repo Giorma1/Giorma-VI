@@ -50,7 +50,7 @@ rem Texture uploads: 80 ms a pass (16 in the base settings; 250 the emulator's d
 rem open world uploaded 3,000-4,500 textures a minute and walls stayed black for 10+ minutes. 80 loaded
 rem six times faster but loading a save in game ran the shared memory to its limit (7.39 of 7.42 GB); 48
 rem loads about twice as fast as 16 (8,000 left waiting after 6 minutes instead of 20,000).
-set "VICTORY_TEXTURE_STAGE_MS=48"
+set "VICTORY_TEXTURE_STAGE_MS=16"
 rem Textures the card has no room for go to the PC's memory while shared memory is under 75%
 set "VICTORY_TEXTURES_IN_PC_PERCENT=75"
 set "VICTORY_LEVELS_ON_DEMAND=0"
