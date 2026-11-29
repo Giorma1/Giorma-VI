@@ -95,6 +95,19 @@ Each is its own commit:
 - **foxhound v0.8's write faults** (`VICTORY_FAULT_ASK`, `VICTORY_PLANE_PIN`):
   faults no longer ask Windows whether a block another thread opens is
   writable.
+- **Shader loops stop after 4,096 rounds** (1,048,576 upstream): the limit
+  holds for each entry into a loop, so a loop inside a loop on data not
+  mirrored yet ran for billions of rounds and Windows reset the GPU after its
+  2 seconds (`dispatch 1x1x1`, found with `VICTORY_D3D12_DRED=1`). Same
+  picture and frame rate in the open world.
+- **Keys for the title's own controller scheme** (`bindings.ini`): Shift run
+  (left stick click), Space jump, Ctrl crouch, R melee, F/E interact, Q cover,
+  Tab holster, C look behind, M map. The title drives with the triggers, so
+  **V switches to a driving layout** where W accelerates and S brakes/reverses
+  (`DriveToggle` in `bindings.ini`).
+- **`VICTORY_TEXTURES_IN_PC_PERCENT`**: the line of shared GPU memory under
+  which textures the card has no room for go to the PC's memory (75 as
+  foxhound has it).
 - **A floor for the stand-in light** (`VICTORY_AMBIENT=<level>+<floor>`, e.g.
   `1.5+0.3`): dark rooms dim instead of black. Off in the launcher.
 - **Window eviction under shared-memory pressure** (`VICTORY_WINDOW_EVICT=1`):
@@ -171,8 +184,14 @@ without diagnostics (no gain seen in 53 minutes of play).
 6. Play with `Play-Lite.cmd`.
 
 Keys (`bindings.ini`, change them there): WASD move, mouse camera, left/right
-mouse shoot/aim, Shift sprint, Space jump, F enter vehicle, Ctrl crouch, R
-back, Tab/Q bumpers, Esc menu, F1 settings. An Xbox pad works too.
+mouse shoot/aim, Shift run, Space jump, Ctrl crouch, R melee, F or E
+interact/enter vehicle, Q cover, Tab holster, C look behind, M map, Esc pause,
+F1 settings. **In a vehicle press V**: W accelerates, S brakes and reverses
+(press V again on foot). An Xbox pad works too.
+
+**Do not load a save from the pause menu**: the game starts in your latest
+save; loading another one while a world is loaded loses the GPU (see Known
+issues).
 
 ## Building from source
 
@@ -198,14 +217,22 @@ and [docs/](docs/).
 
 ## Known issues
 
+- **Loading a save from the pause menu crashes** (the device is lost), in
+  every VIctory build tested, VIctory-NVIDIA as shipped too: the GPU reads the
+  old world's memory after it was freed (a page fault "inside freed" in the
+  crash data). Start the game in the save you want instead (it starts in the
+  latest one).
 - 16 GB of RAM is still tight: the emulator holds 17.5-23 GB, so Windows pages
   to the SSD, and loading a new area is slow for a few minutes. 32 GB helps
   most.
 - In the open world the shared GPU memory still reaches 7.0 of 7.4 GB for a
   minute or two while a new area loads; frame rate drops to 3-5 fps then.
 - Busy places (the houses by the docks: 6,000-12,000 draws a frame) run at
-  5-9 fps, and walls in shade are dark: the stand-in for the ray-traced light
-  does not reach them (`VICTORY_AMBIENT=1.5+0.3` lifts the shade a little).
+  5-9 fps, and the open world takes about 10 minutes to load every texture
+  (3,000-4,500 a minute at `VICTORY_TEXTURE_STAGE_MS=16`; 48 and 80 load two
+  to six times faster but made loading frames long enough for Windows to reset
+  the GPU on this laptop). Walls in shade and nights are dark: the stand-in
+  for the ray-traced light does not reach them.
 - Stretched shapes: the window reach fixes most; a mesh whose streams lie
   more than 512 KB past its window can still show one for a frame.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.

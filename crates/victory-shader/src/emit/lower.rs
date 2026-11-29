@@ -516,7 +516,13 @@ struct Look {
 /// until the driver resets it. A lane that reaches the limit leaves the
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+// Local change (VIctory-Lite): 4,096, not 1 << 20. The limit holds for each
+// entry into a loop, so a loop inside a loop on such data ran for 2^40
+// rounds: loading a save from the pause menu hung an RTX 2060 for more than
+// Windows' 2 seconds (`dispatch 1x1x1`, the device reset) every time. At
+// 4,096 the open world draws the same at the same frame rate (9.4 and 9.8
+// fps in two 8-minute runs from one save).
+pub(super) const LOOP_LIMIT: u32 = 1 << 12;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
