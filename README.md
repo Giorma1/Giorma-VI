@@ -25,13 +25,21 @@ profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
 | Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
 |---|---|---|---|---|---|
-| Yes | Yes | Yes | Yes (prison & open world) | **~13 fps** prison (12.98 fps scripted, up to 15–16 fps in release play; was ~10 fps) / **8–12 fps** open world (5–9 fps in busy docks or while streaming) | No crashes in normal play (53 min open-world session). **Load saves only from the start, not the pause menu.** |
+| Yes | Yes | Yes | Yes (prison & open world) | **~13–14 fps** prison (was ~10) / **8–12 fps** open world (5–9 fps in busy places or while a new area loads) | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
 
-### What's new (v2026.11.31)
+### What's new (2026-11-30, update 2: release `v2026.11.31`)
 
-- **Prison ~10 → ~13 fps** (98.1 → 77.3 ms/frame in the scripted cell-window benchmark, reaching 14–16 fps in release gameplay) with smoother frame pacing (p95 138 → 84–94 ms), via `victory-gpu` submitting-thread & lock-contention optimizations (`host.rs`, `shadow.rs`, `watch.rs`) and tuned launcher switches (`VICTORY_CARD_AWAKE=0`, `VICTORY_D3D12_DRED=faults`, `VICTORY_PLACED_READS=1`, `VICTORY_FILL_TITLE=1`, `VICTORY_FAULT_UNLOCKED=1`, `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`, `VICTORY_LATE_WAIT_LISTS=512`).
-- **Default window scale set to `1.5`** (`1920x1080` window for 720p output instead of `2` / 1440p).
-- **Reminder:** load saves only from the start of the game, not from the pause menu (world-switch from pause crashes in all VIctory builds).
+- **About 30% faster:** the prison goes from ~10 to ~13–14 fps (scripted cell-window
+  benchmark: 98.1 → 77.3 ms a frame).
+- **Smoother:** fewer big stutters (the slowest 5% of frames: 138 → 84–94 ms).
+- **Less waiting inside the emulator:** the CPU and GPU stop and wait for each other
+  much less, and the GPU no longer runs a "keep awake" loop, so it runs cooler.
+  Code: the submitting thread's locks in `victory-gpu` (`host.rs`, `shadow.rs`,
+  `watch.rs`); launcher: `VICTORY_CARD_AWAKE=0`, `VICTORY_PLACED_READS=1`,
+  `VICTORY_FILL_TITLE=1`, `VICTORY_FAULT_UNLOCKED=1`, wider submission joining.
+- **The window fits the screen:** 1920x1080 (was 2560x1440).
+- **Updating from 2026-11-30:** replace the files; `Setup-Lite.cmd` and
+  `Build-Pipelines.cmd` are not needed again.
 
 | | Detail |
 |---|---|
@@ -220,9 +228,13 @@ cannot change while the game runs). What F1 saves is in
 `victory-settings.txt` beside `Play-Lite.cmd`; delete it to go back to the
 defaults.
 
+The first start of a new build can be black or slow for a few minutes while
+your GPU driver builds its shaders; let it finish, the next starts are fast.
+
 **Do not load a save from the pause menu or start a new game from it**: the game starts in your latest
 save; loading another one while a world is loaded loses the GPU (see Known
-issues).
+issues). **Do not skip cutscenes that take you from inside a building to the
+open world**: let them play.
 
 ## Building from source
 
@@ -253,6 +265,11 @@ and [docs/](docs/).
   old world's memory after it was freed (a page fault "inside freed" in the
   crash data). Start the game in the save you want instead (it starts in the
   latest one).
+- **Skipping a cutscene that goes from inside a building to the open world
+  crashes the same way**: after its loading screen, the first frame of the open
+  world loses the GPU. Skipping cutscenes that stay in one place works. Resuming
+  after a long pause in a busy open-world spot crashed once too. All of these
+  are the same old bug (big scene changes), the one being worked on next.
 - 16 GB of RAM is still tight: the emulator holds 17.5-23 GB, so Windows pages
   to the SSD, and loading a new area is slow for a few minutes. 32 GB helps
   most.
