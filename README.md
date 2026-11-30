@@ -260,6 +260,19 @@ and [docs/](docs/).
 
 ## Known issues
 
+### What crashes and what does not (tested on the laptop above)
+
+| Works | Crashes |
+|---|---|
+| Starting the game (it loads your latest save) | Loading a save from the **pause menu** |
+| Playing the prison and the open world, driving, missions | Starting a **new game from the pause menu** |
+| Pausing and resuming (4 × 30 s in the prison) | **Skipping a cutscene that goes from inside a building to the open world** |
+| Skipping cutscenes that stay in one place | Resuming after a long pause in a **busy open-world spot** (happened once) |
+| Letting cutscenes play to the end | |
+| The F1 menu, SAVE AND RESTART | |
+
+If it crashes: start `Play-Lite.cmd` again; the game continues from your last save.
+
 - **Loading a save from the pause menu, or starting a new game from it, crashes** (the device is lost), in
   every VIctory build tested, VIctory-NVIDIA as shipped too: the GPU reads the
   old world's memory after it was freed (a page fault "inside freed" in the
