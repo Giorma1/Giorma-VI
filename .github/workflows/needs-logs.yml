@@ -13,12 +13,12 @@ jobs:
       - uses: actions/github-script@v7
         env:
           REPLY: |
-            Please attach both logs from the run that went wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address bar of File Explorer to get there.
+            Please attach both logs from the run that went wrong. Without them we can only guess.
 
-            1. The play log, in `%LOCALAPPDATA%\victory\logs\`: the newest `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or `victory-nvidia-<date>-<time>.log` (from the script launcher). The window shows its path at the start, on the line `Log: ...`.
-            2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and, if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+            1. The newest play log: `logs\lite-<date>.log` next to `Play-Lite.cmd` (its path is printed at startup on the `Logging to "..."` line).
+            2. The crash log: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` (paste `%LOCALAPPDATA%` into File Explorer's address bar to get there).
 
-            Also say which GPU, Windows version (10 or 11)
+            Also please include your **GPU** model and **Windows version** (10 or 11).
         with:
           script: |
             const body = context.payload.issue.body || '';

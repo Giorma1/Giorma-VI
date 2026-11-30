@@ -17,22 +17,28 @@ kept close to it, see [Credits](#credits).
 This repository holds **no game files**. You need your own copy; see
 [docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-11-29)
+## Status (2026-11-30)
 
-Measured on one laptop, Windows 11: Intel i7-10750H (6 cores), **NVIDIA RTX 2060
-Mobile 6 GB** with Intel UHD (Optimus), **16 GB RAM**, NVMe SSD. Series S
-profile, `Play-Lite.cmd` (720p output, DLSS Quality).
+Measured on **ASUS ROG Zephyrus M15** (Windows 11, Intel i7-10750H 6 cores, **NVIDIA RTX 2060
+Mobile 6 GB** with Intel UHD Optimus, **16 GB RAM**, NVMe SSD). Series S
+profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
-| | Result |
+| Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
+|---|---|---|---|---|---|
+| Yes | Yes | Yes | Yes (prison & open world) | **~13 fps** prison (12.98 fps scripted, up to 15–16 fps in release play; was ~10 fps) / **8–12 fps** open world (5–9 fps in busy docks or while streaming) | No crashes in normal play (53 min open-world session). **Load saves only from the start, not the pause menu.** |
+
+### What's new (v2026.11.31)
+
+- **Prison ~10 → ~13 fps** (98.1 → 77.3 ms/frame in the scripted cell-window benchmark, reaching 14–16 fps in release gameplay) with smoother frame pacing (p95 138 → 84–94 ms), via `victory-gpu` submitting-thread & lock-contention optimizations (`host.rs`, `shadow.rs`, `watch.rs`) and tuned launcher switches (`VICTORY_CARD_AWAKE=0`, `VICTORY_D3D12_DRED=faults`, `VICTORY_PLACED_READS=1`, `VICTORY_FILL_TITLE=1`, `VICTORY_FAULT_UNLOCKED=1`, `VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`, `VICTORY_LATE_WAIT_LISTS=512`).
+- **Default window scale set to `1.5`** (`1920x1080` window for 720p output instead of `2` / 1440p).
+- **Reminder:** load saves only from the start of the game, not from the pause menu (world-switch from pause crashes in all VIctory builds).
+
+| | Detail |
 |---|---|
-| Gets to | main menu, opening cutscenes, first playable scene (prison), open world |
-| Prison scene, once loaded | **10-12 fps** (85-105 ms a frame) |
 | First 2-4 minutes of a new scene (textures streaming) | 3-9 fps |
-| Open world | **5-11 fps** (8-10 most of the time, 5 while a new area streams in) |
-| Stability | **53 minutes of open-world play without a crash** (played by hand, closed by the player; 26 minutes in an earlier session); 20 minutes in the prologue (scripted). With the 512 KB window grid the open world crashed after 10-13 minutes when the shared GPU memory ran full |
 | Card memory (budget 5,187 MB) | peak 4.75 GB |
-| Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 4.1 GB on average in the prison; in the open world 3.5-4.7 GB, 7.0 GB peak while a new area loads (7.7 GB and a lost device with the 512 KB grid) |
-| Memory the emulator holds | 17.5 GB in the prison (19.3 GB before upstream's memory stack) |
+| Shared GPU memory (budget 7,423 MB with 16 GB of RAM) | 4.1–4.4 GB in the prison; in the open world 3.5-4.7 GB, 7.0 GB peak while a new area loads (7.7 GB and a lost device with the 512 KB grid) |
+| Memory the emulator holds | 16.6–17.5 GB in the prison (19.3 GB before upstream's memory stack) |
 | Pipelines refused by the driver | 0 (64-lane programs now run on 32-lane NVIDIA waves) |
 
 The same laptop with the upstream settings: about 3 fps in the prison, black
@@ -130,8 +136,16 @@ Each is its own commit:
   per-frame pass over its buffer views holds nearly every window and keeps
   it in use. It stays on as a last guard; the 64 KB window grid (below) is
   what keeps the open world under the line.
-- **A larger window** (`VICTORY_WINDOW_SCALE=2`): the 720p output in a
-  2560x1440 window; the picture is stretched, the render size stays.
+- **A larger window** (`VICTORY_WINDOW_SCALE=1.5`): the 720p output in a
+  1920x1080 window; the picture is stretched, the render size stays.
+- **Submitting-thread and lock-contention fast paths** (`victory-gpu`): fused
+  step-span walks, lock-free `has_pending`/`all_copied` checks, 64-way striped
+  `Shadow::merging` locks, and non-straggler `wide_each` dispatch, paired with
+  `VICTORY_D3D12_DRED=faults`, `VICTORY_CARD_AWAKE=0`, `VICTORY_PLACED_READS=1`,
+  `VICTORY_FILL_TITLE=1`, `VICTORY_FAULT_UNLOCKED=1`, and wider submission
+  joining (`VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`,
+  `VICTORY_LATE_WAIT_LISTS=512`), cutting prison scene frame time from 98.1 ms
+  to 77.3 ms (~10 → ~13 fps, p95 138 → 84–94 ms).
 
 ### Settings
 

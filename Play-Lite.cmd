@@ -9,8 +9,8 @@ rem First time: Setup-Lite.cmd (shaders), play once to the first scene, then Bui
 
 set "root=%~dp0"
 set "exe=%root%victory.exe"
-if not exist "%exe%" set "exe=%root%target\diag\victory.exe"
 if not exist "%exe%" set "exe=%root%target\release\victory.exe"
+if not exist "%exe%" set "exe=%root%target\diag\victory.exe"
 if not exist "%exe%" (
   echo victory.exe not found. Use the release zip, or build: cargo build --locked --release -p victory
   pause & exit /b 1
@@ -26,14 +26,23 @@ if not exist "%game%" ( echo Not found: %game% & pause & exit /b 2 )
 
 rem ---- The fork's own settings (scripts\play-foxhound.ps1) ----
 set "VICTORY_THIN=1"
-set "VICTORY_JOIN_PARTS=8"
+rem Wider submission joining and in-flight list headroom (17 -> 15 submissions/frame)
+set "VICTORY_JOIN_PARTS=16"
+set "VICTORY_JOIN_LISTS=96"
+set "VICTORY_LATE_WAIT_LISTS=512"
 set "VICTORY_RELAY=2"
 set "VICTORY_RELAY_COPY=1"
 set "VICTORY_WIDE_BACK=1"
 set "VICTORY_CARD_REHASH_RUNS=1"
 set "VICTORY_JOIN_COPIES=1"
 set "VICTORY_CARD_STEPS=2"
-set "VICTORY_CARD_AWAKE=1"
+rem Placed-copy reads on the card + title-side upload fills: eliminates ~36-45 ms GPU drain waits
+set "VICTORY_PLACED_READS=1"
+set "VICTORY_FILL_TITLE=1"
+rem Dummy GPU spin-loop off: saves GPU load and heat on a 6 GB laptop card
+set "VICTORY_CARD_AWAKE=0"
+rem Handle write faults without holding the global guards lock (70 -> 5 ms lock wait/frame)
+set "VICTORY_FAULT_UNLOCKED=1"
 set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 set "VICTORY_INDIRECT_WINDOW=1"
 set "VICTORY_INDIRECT_BATCH=2"
@@ -98,8 +107,8 @@ set "VICTORY_CARD_ROOM_FOR_TARGETS_MB=1024"
 rem Stand-in light; for a floor in dark rooms use e.g. 1.5+0.3
 set "VICTORY_AMBIENT=1.5"
 rem Mouse as the right stick (camera); left button RT, right button LT
-rem Window twice the title's size (the picture is stretched; the render size stays)
-set "VICTORY_WINDOW_SCALE=2"
+rem Window 1.5x the title's size (1920x1080 for 720p output; the picture is stretched, the render size stays)
+set "VICTORY_WINDOW_SCALE=1.5"
 set "VICTORY_MOUSE_CAPTURE=1"
 rem Keys and mouse from bindings.ini (upstream's mouse and keyboard, ItsMK1/VIctory-MnK-patches):
 rem Shift sprint, Space jump, F enter vehicle, Ctrl crouch. Without the file: our own mouse look.
@@ -155,7 +164,8 @@ if not "%VICTORY_MENU_FPS%"=="1000" set /a VICTORY_FRAME_INTERVAL_US=1000000/%VI
 echo Picture: %VICTORY_MENU_S_RES%p, DLSS %VICTORY_MENU_DLSS%, console %VICTORY_MENU_CONSOLE% (change them in the game with F1)
 
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
-set "VICTORY_D3D12_DRED=light"
+rem Page-fault data on device loss without per-command breadcrumb overhead
+set "VICTORY_D3D12_DRED=faults"
 
 rem One log per start, in logs\ next to this file
 set "stamp="
