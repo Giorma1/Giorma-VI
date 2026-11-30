@@ -25,7 +25,7 @@ profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
 | Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
 |---|---|---|---|---|---|
-| Yes | Yes | Yes | Yes (prison & open world) | **~13–14 fps** prison (was ~10) / **8–12 fps** open world (5–9 fps in busy places or while a new area loads) | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
+| Yes | Yes | Yes | Yes (prison & open world) | **~13–14 fps** prison, up to 18 in lighter scenes (was ~10) / **~9–13 fps** open world (5–9 fps in busy places or while a new area loads) | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
 
 ### What's new (2026-11-30, update 2: release `v2026.11.31`)
 
@@ -52,11 +52,16 @@ profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 The same laptop with the upstream settings: about 3 fps in the prison, black
 walls, crashes after 2-16 minutes.
 
-Videos of one session on that laptop (filmed with a phone, no frame
-generation, 720p with DLSS Quality, no crash):
+Videos of this version on that laptop (update 2, recorded on the laptop itself
+with NVIDIA's recorder, which costs about 2 fps; the overlay shows the real fps,
+GPU and CPU use; 720p with DLSS Quality, no frame generation):
 
-- [Part 1: prison prologue (9 min)](https://www.youtube.com/watch?v=sAJfiAuPFjY)
-- [Part 2: open world and the Gone Fishing mission (13 min)](https://www.youtube.com/watch?v=I-yNB_StpCM)
+- [Part 1: Lucia, prison (~13-14 fps, up to 18 in lighter scenes)](https://www.youtube.com/watch?v=AQWisqXGqaM)
+- [Part 2: Jason, open world and the boat mission (~9-13 fps)](https://www.youtube.com/watch?v=CH_34JbxYoU)
+
+Before (the first version, 2026-11-28, filmed with a phone):
+[Part 1: prison prologue](https://www.youtube.com/watch?v=sAJfiAuPFjY),
+[Part 2: open world and the Gone Fishing mission](https://www.youtube.com/watch?v=I-yNB_StpCM).
 
 Compared with VIctory-NVIDIA as shipped, on the same laptop and the same
 scripted route (2026-11-28): VIctory-Lite 10.2 fps with 76-97% of the picture
