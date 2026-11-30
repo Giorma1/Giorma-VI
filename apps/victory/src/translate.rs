@@ -717,9 +717,12 @@ fn check(
         let hash = blake3::hash(format!("{shader:?}").as_bytes()).to_hex();
         t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
     }
-    // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
+    // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file
+    // (with `VICTORY_EMIT_DUMP_MATCH=<a,b>`, those whose label holds one).
     if t.list
         && let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP")
+        && std::env::var("VICTORY_EMIT_DUMP_MATCH")
+            .map_or(true, |m| m.split(',').any(|w| !w.is_empty() && label().contains(w)))
     {
         let name: String = label()
             .chars()
