@@ -7500,7 +7500,9 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        // GPU timing needs the notes too: full device-removed data makes the
+        // title fault while loading on some machines (RTX 2060, 2026-11-30).
+        if !dred_on() && !timing() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
