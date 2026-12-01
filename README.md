@@ -1,4 +1,6 @@
-# VIctory-Lite
+# VIctory-Didgori
+
+*(formerly VIctory-Lite)*
 
 **VIctory for low-memory PCs: 16 GB of RAM and a 6 GB NVIDIA card.**
 
@@ -6,7 +8,7 @@ The other VIctory forks are developed and measured on desktops with 32-64 GB
 of RAM and 12-24 GB cards. On a laptop with 16 GB of RAM and an RTX 2060
 Mobile 6 GB the same builds ran at about 3 fps, drew the walls black and
 crashed after a few minutes: the card's memory or the memory Windows lets
-the card share with the PC ran full. VIctory-Lite is the work of finding out
+the card share with the PC ran full. VIctory-Didgori is the work of finding out
 why, run by run, and fixing it: code changes where the emulator chose the
 wrong GPU or kept memory it did not need, and a launcher with every setting
 measured on that machine.
@@ -64,7 +66,7 @@ Before (the first version, 2026-11-28, filmed with a phone):
 [Part 2: open world and the Gone Fishing mission](https://www.youtube.com/watch?v=I-yNB_StpCM).
 
 Compared with VIctory-NVIDIA as shipped, on the same laptop and the same
-scripted route (2026-11-28): VIctory-Lite 10.2 fps with 76-97% of the picture
+scripted route (2026-11-28): VIctory-Didgori (then VIctory-Lite) 10.2 fps with 76-97% of the picture
 drawn; VIctory-NVIDIA 7.6 fps with 4-17% drawn, the textures waiting for room
 its 3 GB render-target reserve keeps on a 6 GB card.
 
@@ -73,13 +75,13 @@ and the memory settings do no harm on bigger ones, but only the laptop above
 has been tested. Reports are welcome: open an issue with your log and your
 hardware.
 
-## What VIctory-Lite changes
+## What VIctory-Didgori changes
 
 ### Code
 
 Each is its own commit:
 
-- (Optimus laptops: VIctory-Lite first made the device on the high-performance
+- (Optimus laptops: VIctory-Didgori first made the device on the high-performance
   adapter so a hybrid laptop does not run on its Intel GPU; upstream now picks
   the card with its own memory, which does the same, and that fix was dropped.)
 - **720p output** (`VICTORY_OUTPUT=1280x720`, with `VICTORY_RENDER_SCALE`
@@ -208,7 +210,7 @@ without diagnostics (no gain seen in 53 minutes of play).
 
 ## Quick start (release zip)
 
-1. Download the zip from [Releases](https://github.com/didgori-1121/VIctory-Lite/releases)
+1. Download the zip from [Releases](https://github.com/didgori-1121/VIctory-Didgori/releases)
    and put its files into your own dump's folder, beside `game_scarlett_master.exe`.
 2. Run `Get-NVIDIA-DLSS.cmd` once (NVIDIA's DLSS files from NVIDIA's GitHub,
    about 70 MB). Without them the game runs at 1080p without DLSS, slower.
@@ -306,7 +308,7 @@ If it crashes: start `Play-Lite.cmd` again; the game continues from your last sa
 
 ## Credits
 
-VIctory-Lite is a small layer on a tree of other people's work; the whole
+VIctory-Didgori is a small layer on a tree of other people's work; the whole
 history is kept in this repository.
 
 - **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by

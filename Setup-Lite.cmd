@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-rem VIctory-Lite first-time setup, in two steps:
+rem VIctory-Didgori first-time setup, in two steps:
 rem   1. Setup-Lite.cmd        translates the game's shaders (a few minutes)
 rem   2. play once with Play-Lite.cmd until the first scene, close the game, then
 rem      Build-Pipelines.cmd  builds every pipeline the game uses (up to an hour; it goes on

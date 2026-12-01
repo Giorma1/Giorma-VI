@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
-rem VIctory-Lite launcher: settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
-rem See README.md, "VIctory-Lite". Usage, any of:
+rem VIctory-Didgori launcher (formerly VIctory-Lite): settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
+rem See README.md, "VIctory-Didgori". Usage, any of:
 rem   - put this folder's files into your own dump's folder (beside game_scarlett_master.exe) and run it
 rem   - Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
 rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
@@ -85,7 +85,7 @@ set "VICTORY_SLOT_EVICT=1"
 set "VICTORY_ALLOCATOR_TRIM=1"
 set "VICTORY_BUDGET_PACK=1"
 
-rem ---- VIctory-Lite: low memory (16 GB RAM, 6 GB VRAM) ----
+rem ---- VIctory-Didgori: low memory (16 GB RAM, 6 GB VRAM) ----
 rem Pipeline compilers not starved on 6-core CPUs
 set "VICTORY_PIPELINE_LOWEST=0"
 rem Smaller copies of title memory: 64 KB windows (the open world ran the shared memory out at 512),
