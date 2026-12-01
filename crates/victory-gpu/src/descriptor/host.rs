@@ -507,6 +507,9 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             },
         },
         _ => {
+            if dimension != 0 {
+                crate::black_trace::note_neutral_null(dimension);
+            }
             null_for(view, at);
             return None;
         }
@@ -746,6 +749,7 @@ impl Spans {
                 return stale;
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
+                crate::black_trace::note_stale(index, start, end, at, old_end, slots.len());
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2786,6 +2790,11 @@ impl HostHeap {
                 }
             }
         }
+        if crate::black_trace::on() {
+            let text: String = view_at(key as u32, (key >> 32) as u32)
+                .map_or_else(|| "none".into(), |v| format!("{v:?}").chars().take(180).collect());
+            crate::black_trace::note_gone(index, key, &text);
+        }
         self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -3521,6 +3530,10 @@ impl HostHeap {
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
+            if crate::black_trace::on() && is_texture_view(view) {
+                let text: String = format!("{view:?}").chars().take(180).collect();
+                crate::black_trace::note_mirror_null("make_at", index, &text);
+            }
             null_for(view, self.at(index));
         }
         self.put(index);
@@ -4093,6 +4106,10 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             if kept.is_none() && !self.sampler {
+                if !later && crate::black_trace::on() && is_texture_view(&view) {
+                    let text: String = format!("{view:?}").chars().take(180).collect();
+                    crate::black_trace::note_mirror_null("mirror", index, &text);
+                }
                 null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {

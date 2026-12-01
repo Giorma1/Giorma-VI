@@ -10020,6 +10020,7 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                crate::black_trace::report();
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))

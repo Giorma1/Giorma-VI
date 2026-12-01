@@ -1822,6 +1822,15 @@ impl Staging {
         } else {
             u32::MAX
         };
+        crate::black_trace::note_detile(
+            self.memory as usize,
+            self.first,
+            self.mips,
+            self.on_demand,
+            self.once.load(std::sync::atomic::Ordering::Relaxed),
+            &self.layout,
+            tiled,
+        );
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(

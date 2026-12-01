@@ -3337,6 +3337,7 @@ impl State {
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    crate::black_trace::note_away(index, address, first, len, resource);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
                     rest(0, || host.texture_slot_gone(index));

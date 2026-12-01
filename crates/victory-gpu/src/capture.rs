@@ -47,7 +47,12 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    let trace_hit = crate::black_trace::on() && {
+        let w = TRACE_WORLD.load(std::sync::atomic::Ordering::Relaxed);
+        (w != u64::MAX && n == w.saturating_add(300))
+            || n == TRACE_F9_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after)) || trace_hit
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
@@ -122,12 +127,39 @@ fn world_on() -> bool {
 
 /// The first frame that ran 500 draws or more (`VICTORY_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static TRACE_WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static TRACE_F9_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    if crate::black_trace::on() {
+        if drawn.saturating_sub(before) >= 500
+            && TRACE_WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
+        {
+            tracing::info!(
+                frame,
+                target_frame = frame + 300,
+                "BLACK_TRACE: first 3D world frame; auto-dumping G-buffer targets at frame {} (or press F9 anytime)",
+                frame + 300
+            );
+        }
+        static F9_WAS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // SAFETY: Win32 key-state query with no memory safety preconditions.
+        let down = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x78) } < 0;
+        if down && !F9_WAS_DOWN.swap(true, Relaxed) {
+            TRACE_F9_FRAME.store(frame + 1, Relaxed);
+            tracing::info!(
+                target_frame = frame + 1,
+                "BLACK_TRACE: F9 pressed; capturing frame {} + G-buffer targets",
+                frame + 1
+            );
+        } else if !down {
+            F9_WAS_DOWN.store(false, Relaxed);
+        }
+    }
     if world_on()
         && drawn.saturating_sub(before) >= 500
         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
