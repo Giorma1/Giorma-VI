@@ -653,6 +653,8 @@ pub(crate) fn read_all(start: u64) {
 pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
+    /// `VICTORY_SPAN_FIX=1`: keep spans within `HEAD` that do not overlap.
+    span_fix: bool,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
     by_slot: std::collections::HashMap<u32, u64>,
     /// The level each slot's view starts at, and where what it is read from
@@ -732,10 +734,12 @@ impl Spans {
         }
         let rule = self.rule;
         // The spans the view cannot be there with.
+        let fix = self.span_fix;
         let clashing: Vec<u64> = match rule {
             Rule::Start => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|&(&at, &(old_end, _))| !fix || (old_end > start && end > at))
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -795,7 +799,11 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        let after = start.saturating_add(HEAD);
+        if self.span_fix && after >= end {
+            return None;
+        }
+        self.by_start.range(after..end).next().map(|(at, _)| *at)
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -936,6 +944,14 @@ fn stale_rule() -> Rule {
         Ok("overlap") => Rule::Overlap,
         _ => Rule::Start,
     })
+}
+
+/// `VICTORY_SPAN_FIX=1` (off by default): under [`Rule::Start`], placed
+/// textures within [`HEAD`] bytes whose `[start, end)` ranges do not overlap
+/// (`old_end <= start || end <= at`) are kept instead of marked stale.
+fn span_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SPAN_FIX"))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
@@ -3444,6 +3460,7 @@ impl HostHeap {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
+                    placed.span_fix = span_fix();
                     self.spanned.put(index);
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first, held);
@@ -6403,6 +6420,23 @@ mod tests {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    #[test]
+    fn small_non_overlapping_textures_stay_when_span_fix_is_on() {
+        let mut spans = Spans { span_fix: true, ..Default::default() };
+        let at = 0x5_6ca8_1d00u64;
+        // Back-to-back 0xb00-byte (< 4 KiB) textures: zero overlap, none stale.
+        assert!(spans.note(1, at, at + 0xb00, true).is_empty());
+        assert!(spans.note(2, at + 0xb00, at + 0x1600, true).is_empty());
+        assert!(spans.note(3, at - 0xb00, at, true).is_empty());
+        let mut kept = spans.slots_in(0, u64::MAX);
+        kept.sort_unstable();
+        assert_eq!(kept, [1, 2, 3]);
+        // Same start or genuinely overlapping head still replaces the old view.
+        assert_eq!(spans.note(4, at, at + 0x900, true), [1]);
+        assert_eq!(spans.note(5, at + 0x400, at + 0xd00, true), [4, 2]);
+        assert_eq!(spans.next_start(at + 0x400, at + 0xd00), None);
     }
 
     /// A slot written with another texture leaves its old span; the same
