@@ -3807,7 +3807,12 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, SPEC_F32, SPEC_U32, Views,
+        };
+        if role == Role::Specular && crate::ambient::specular_floor() <= 0.0 {
+            return false;
+        }
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -3875,6 +3880,7 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Specular => SPEC_U32,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -3929,12 +3935,46 @@ impl State {
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
                 .find(|(desc, _)| fits(desc))
         };
+        let mut spec_extra = None;
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
                 scan(ResourceType::Uav, &|d| {
                     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
                 })
             }),
+            Role::Specular => {
+                let u32_uav = entry(ResourceType::Uav, SPEC_U32);
+                let f32_uav = entry(ResourceType::Uav, SPEC_F32);
+                static LOGGED: AtomicU64 = AtomicU64::new(0);
+                if LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                    let fmt = |v: &Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)>| match v {
+                        Some((d, _)) => format!("{}x{} f{} dim{}", d.Width, d.Height, d.Format.0, d.Dimension.0),
+                        None => "-".to_owned(),
+                    };
+                    tracing::info!(
+                        program = %p.name,
+                        uav_40 = %fmt(&f32_uav),
+                        uav_48 = %fmt(&u32_uav),
+                        "specular floor: CS_UpdateHistory UAVs"
+                    );
+                }
+                let u32_ok = u32_uav.filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Width >= 64
+                        && d.Height >= 64
+                        && matches!(d.Format.0, 42 | 39)
+                });
+                let f32_ok = f32_uav.filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Width >= 64
+                        && d.Height >= 64
+                        && matches!(d.Format.0, 26 | 10)
+                });
+                if u32_ok.is_some() && f32_ok.is_some() {
+                    spec_extra = f32_ok;
+                }
+                u32_ok.or(f32_ok)
+            }
             _ => entry(ResourceType::Uav, at),
         };
         let usual_depth = |at: (u8, u32)| {
@@ -3948,17 +3988,18 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        let depth_size_fits = |d: &D3D12_RESOURCE_DESC, w: u64, h: u32| {
+            let twice = d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+            let same = role == Role::Specular && d.Width == w && d.Height == h;
+            twice || same
+        };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
-            Role::Miss => usual_depth(MISS_DEPTH)
-                .filter(|(d, _)| {
-                    image.as_ref().is_some_and(|(i, _)| {
-                        d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
-                    })
-                })
+            Role::Miss | Role::Specular => usual_depth(MISS_DEPTH)
+                .filter(|(d, _)| image.as_ref().is_some_and(|(i, _)| depth_size_fits(d, i.Width, i.Height)))
                 .or_else(|| {
                 let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
                 // The picture's depth: twice the rays' image each way (run
@@ -3977,9 +4018,7 @@ impl State {
                                 | DXGI_FORMAT_R32G8X24_TYPELESS
                                 | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
                         )
-                        && half.is_some_and(|(w, h)| {
-                            d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
-                        })
+                        && half.is_some_and(|(w, h)| depth_size_fits(d, w, h))
                 })
             })
             .or_else(|| {
@@ -4011,9 +4050,7 @@ impl State {
                     let Some(host) = crate::resource::host_resource(resource as This) else { continue };
                     // SAFETY: a live resource.
                     let d = unsafe { host.GetDesc() };
-                    let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                        && d.Width.abs_diff(w * 2) <= 1
-                        && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1;
+                    let fits = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && depth_size_fits(&d, w, h);
                     if !fits {
                         continue;
                     }
@@ -4070,13 +4107,17 @@ impl State {
             }
             return false;
         };
-        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT; R16G16B16A16_FLOAT.)
+        let format_ok = match role {
+            Role::Resolve => of.Format.0 == 42,
+            Role::Specular => matches!(of.Format.0, 42 | 39 | 26 | 10),
+            _ => of.Format.0 == 26,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        // The miss program's image is of half the picture's size, its depth
-        // (32-bit) of the whole.
+        // The miss and specular denoiser images are half (or full) the picture's size,
+        // with 32-bit scene depth.
         let sizes = match role {
-            Role::Miss => {
+            Role::Miss | Role::Specular => {
                 use windows::Win32::Graphics::Dxgi::Common::{
                     DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT,
                     DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
@@ -4094,7 +4135,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if !format_ok || !sizes || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4107,9 +4148,23 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            format: of.Format.0,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
+        }
+        if ran && role == Role::Specular {
+            crate::ambient::note_spec_floor([of.Width as u32, of.Height], of.Format.0);
+            if let Some((extra_of, extra_img)) = spec_extra {
+                crate::ambient::after(list, role, &Views {
+                    image: extra_img,
+                    depth,
+                    size: [extra_of.Width as u32, extra_of.Height],
+                    slices: u32::from(extra_of.DepthOrArraySize),
+                    depth_size: [seen.Width as u32, seen.Height],
+                    format: extra_of.Format.0,
+                });
+            }
         }
         ran
     }
@@ -5441,7 +5496,8 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Specular)) =
+                p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {
             unsettle_indirect(list);

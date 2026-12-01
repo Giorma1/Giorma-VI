@@ -68,6 +68,9 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Final denoised indirect specular reflection output after both tile
+    /// passes (`sr_denoising:CS_UpdateHistory` / `CS_BilateralBlurAndUpdateHistory`).
+    Specular,
 }
 
 /// The program's part in this, by its name in the container.
@@ -81,6 +84,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"CS_UpdateHistory_") || has(b"CS_BilateralBlurAndUpdateHistory_") {
+        Some(Role::Specular)
     } else {
         None
     }
@@ -107,6 +112,11 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// of the picture's size).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// Where `sr_denoising:CS_UpdateHistory` / `CS_BilateralBlurAndUpdateHistory`
+/// writes the final denoised indirect specular reflection output: float RGB at
+/// `(1, 40)` or packed R9G9B9E5 (`R32_UINT`) at `(1, 48)`.
+pub(crate) const SPEC_F32: (u8, u32) = (1, 40);
+pub(crate) const SPEC_U32: (u8, u32) = (1, 48);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
@@ -144,7 +154,25 @@ fn set() -> Set {
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some() || specular_floor() > 0.0) && !crate::pipeline::builder_runs()
+}
+
+/// `VICTORY_SPECULAR_FLOOR=<scale>` (off by default): after
+/// `sr_denoising:CS_UpdateHistory` / `CS_BilateralBlurAndUpdateHistory`, raises
+/// dark pixels in the final denoised indirect specular texture with
+/// `max(was, room_estimate * scale)` so bare indoor metals (`BaseColor ≈ 0`,
+/// high `Specular F0`) are lit cleanly while keeping real reflections intact.
+fn parse_specular_floor(set: &str) -> f32 {
+    let trimmed = set.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+        return 0.0;
+    }
+    trimmed.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+pub(crate) fn specular_floor() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| parse_specular_floor(&std::env::var("VICTORY_SPECULAR_FLOOR").unwrap_or_default()))
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -397,8 +425,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+#if defined(RAISE) || defined(SPEC_FLOOR_U32)
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -411,6 +438,124 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#if defined(SPEC_FLOOR_F32) || defined(SPEC_FLOOR_F4) || defined(SPEC_FLOOR_U32)
+float3 sanitize_spec(float3 c) {
+    c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) c = 0.0;
+    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) c = 0.0;
+    return c;
+}
+float3 spec_floor_estimate(int2 p, float2 size, out bool is_sky) {
+    float3 c = seen(p, size);
+    is_sky = c.z >= 999.0;
+    if (is_sky) return 0.0;
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float open = 1.0;
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+        float occ = 0.0;
+        const int N = 12;
+        for (int i = 0; i < N; i++) {
+            float a = i * 2.399963 + noise * 6.2831853;
+            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float3 dv = seen(p + int2(round(o)), size) - c;
+            float vv = dot(dv, dv);
+            float over = dot(dv, n) - 0.004 * c.z - 0.005;
+            occ += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+        }
+        open = saturate(1.0 - strength * 2.0 * occ / N);
+    }
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    float3 found = all + 1.5 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.2 * all, 2.5 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.25) * level * open;
+    return sanitize_spec(found);
+}
+#endif
+
+#ifdef SPEC_FLOOR_F32
+RWTexture2D<float3> spec_out : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void spec_floor_f32(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    spec_out.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    bool is_sky;
+    float3 found = spec_floor_estimate(p, size, is_sky);
+    if (is_sky) return;
+    float3 was = sanitize_spec(spec_out[at.xy]);
+    spec_out[at.xy] = max(was, found);
+}
+#endif
+
+#ifdef SPEC_FLOOR_F4
+RWTexture2D<float4> spec_out : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void spec_floor_f4(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    spec_out.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    bool is_sky;
+    float3 found = spec_floor_estimate(p, size, is_sky);
+    if (is_sky) return;
+    float4 raw = spec_out[at.xy];
+    float3 was = sanitize_spec(raw.rgb);
+    spec_out[at.xy] = float4(max(was, found), raw.a);
+}
+#endif
+
+#ifdef SPEC_FLOOR_U32
+RWTexture2D<uint> spec_out : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void spec_floor_u32(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    spec_out.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    bool is_sky;
+    float3 found = spec_floor_estimate(p, size, is_sky);
+    if (is_sky) return;
+    float3 was = sanitize_spec(unpack(spec_out[at.xy]));
+    spec_out[at.xy] = pack(max(was, found));
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -518,6 +663,9 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    spec_f32: ID3D12PipelineState,
+    spec_f4: ID3D12PipelineState,
+    spec_u32: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -550,6 +698,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let spec_f32 = pipeline("SPEC_FLOOR_F32", s!("spec_floor_f32"))?;
+    let spec_f4 = pipeline("SPEC_FLOOR_F4", s!("spec_floor_f4"))?;
+    let spec_u32 = pipeline("SPEC_FLOOR_U32", s!("spec_floor_u32"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -560,6 +711,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        spec_f32,
+        spec_f4,
+        spec_u32,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -597,6 +751,8 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// The DXGI format of `image` (used by [`Role::Specular`] to select UAV type).
+    pub(crate) format: i32,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -686,6 +842,45 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+/// Counts dispatches of the specular floor pass after `CS_UpdateHistory`;
+/// logs a summary every ten seconds.
+pub(crate) fn note_spec_floor(size: [u32; 2], format: i32) {
+    use AtomicOrdering::Relaxed;
+    let scale = specular_floor();
+    if scale <= 0.0 {
+        return;
+    }
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    RAN.fetch_add(1, Relaxed);
+    let frame = crate::frame::current();
+    if LAST_FRAME.swap(frame, Relaxed) != frame {
+        FRAMES.fetch_add(1, Relaxed);
+    }
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    if now.duration_since(since).as_secs_f32() < 10.0 {
+        return;
+    }
+    *last = Some(now);
+    tracing::info!(
+        "specular floor (VICTORY_SPECULAR_FLOOR={scale}) in the last {:.0} s: \
+         {} frames, {} dispatches after CS_UpdateHistory ({}x{}, fmt {})",
+        now.duration_since(since).as_secs_f32(),
+        FRAMES.swap(0, Relaxed),
+        RAN.swap(0, Relaxed),
+        size[0],
+        size[1],
+        format,
+    );
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -694,18 +889,32 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
+    let spec_floor = specular_floor();
     // The share of the estimate, and the constant (for reflections: the
-    // share of the title's sky kept); the keep runs for either stand-in.
+    // share of the title's sky kept); the keep runs for any active stand-in.
     let (level, constant) = match (role, set(), specular()) {
+        (Role::Specular, _, _) if spec_floor > 0.0 => (spec_floor, 0.0),
+        (Role::Specular, _, _) => return false,
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        (Role::Radiance, Set::Off, None) if spec_floor > 0.0 => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
         (_, Set::EstimateFloor(level, floor), _) => (level, floor),
     };
-    let estimate = role == Role::Miss || level > 0.0;
+    let spec_pso = if role == Role::Specular {
+        match views.format {
+            42 | 39 => Some(&pass.spec_u32),
+            26 => Some(&pass.spec_f32),
+            10 => Some(&pass.spec_f4),
+            _ => return false,
+        }
+    } else {
+        None
+    };
+    let estimate = matches!(role, Role::Miss | Role::Specular) || level > 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
@@ -775,6 +984,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.gather, 20, 45, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::Specular => {
+                if let Some(pso) = spec_pso {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                    run(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
+            }
         }
     }
     true
@@ -806,6 +1022,17 @@ mod tests {
     }
 
     #[test]
+    fn specular_floor_settings() {
+        assert_eq!(parse_specular_floor(""), 0.0);
+        assert_eq!(parse_specular_floor("0"), 0.0);
+        assert_eq!(parse_specular_floor("off"), 0.0);
+        assert_eq!(parse_specular_floor("nan"), 0.0);
+        assert_eq!(parse_specular_floor("1"), 1.0);
+        assert_eq!(parse_specular_floor("0.5"), 0.5);
+        assert_eq!(parse_specular_floor("1.5"), 1.5);
+    }
+
+    #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
@@ -814,6 +1041,12 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(role(b"..CS_UpdateHistory_e877ef6e_Wrapped.."), Some(Role::Specular));
+        assert_eq!(role(b"..CS_BilateralBlurAndUpdateHistory_e877ef6e_Wrapped.."), Some(Role::Specular));
+        assert_eq!(role(b"..CS_BilateralBlur_e877ef6e_Wrapped.."), None);
+        assert_eq!(role(b"..CS_BilateralBlurTilingClear_e877ef6e_Wrapped.."), None);
+        assert_eq!(role(b"..CS_BilateralBlurX_e877ef6e_Wrapped.."), None);
+        assert_eq!(role(b"..CS_BilateralBlurY_e877ef6e_Wrapped.."), None);
     }
 
     /// The keep and raise as they act on the light, frame after frame, for
