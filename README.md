@@ -46,7 +46,15 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
   - **AMD FSR 3 Frame Generation** (2x on RTX 20/30 with DLSS upscaling ON), with automatic SHA-256-verified download of AMD FidelityFX DLLs when enabled in F1.
   - **MFG Unlocker** (`MFG UNLOCKER (RTX 20-40)` in F1) now auto-downloads (SHA-256 verified) and loads `MFGUnlocker.dll` before D3D12/Streamline when launching through `Giorma-VI.cmd` — tested working on the RTX 2060 Mobile 6 GB (press **Backspace** in-game to open its menu).
   - **Standalone NVIDIA Reflex** (`NVIDIA REFLEX`: `OFF` / `ON` / `ON + BOOST` in F1) works with or without Frame Generation (including alongside AMD FSR 3) with zero extra FG VRAM.
-  - Clear Windows HAGS check (`ENABLE WINDOWS HAGS AND REBOOT`) and automatic `VICTORY_TEXTURE_ROOM_PERCENT=78` VRAM headroom when Frame Gen is on. Both Frame Generation and MFG Unlocker stay **OFF by default** in the first-run Lite preset for 6 GB stability.
+  - Clear Windows HAGS check (`ENABLE WINDOWS HAGS AND REBOOT`) and automatic `VICTORY_TEXTURE_ROOM_PERCENT=78` + `VICTORY_TEXTURES_IN_PC_PERCENT=65` memory headroom when Frame Gen is on. Both Frame Generation and MFG Unlocker stay **OFF by default** in the first-run Lite preset for 6 GB stability.
+
+Measured on the same RTX 2060 Mobile 6 GB / 16 GB RAM laptop (720p, DLSS Quality):
+
+| Mode | Lighter / Prison (avg / peak) | Heavy Open World (avg / peak) |
+|---|---|---|
+| **No Frame Gen** | **~13–14 fps** (peak **18 fps**) | **~9–13 fps** (5–9 in heavy spots) |
+| **AMD FSR 3 (2X) + Reflex** | **~11 real / ~22–23 FG fps** (peak **15.5 / ~31 FG fps**) | **~9 real / ~18 FG fps** (peak **11.9 / ~24 FG fps**) |
+| **MFG Unlocker (2X DLSS FG)** | **~9.4 real / ~19 FG fps** (peak **15.4 / ~31 FG fps**) | **~8.0 real / ~16 FG fps** (peak **11.2 / ~22 FG fps**) |
 - **Updating from `v2026.11.31`:** replace the files; `Setup-Giorma-VI.cmd` and `Build-Pipelines.cmd` are not needed again.
 
 ### Earlier: update 2 (2026-11-30, release `v2026.11.31`)

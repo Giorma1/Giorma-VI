@@ -147,6 +147,7 @@ set "VICTORY_ASYNC_SUBMIT="
 
 rem ---- Apply user-saved F1 choices (victory-settings.txt ALWAYS wins over Lite defaults) ----
 set "_user_tex_room="
+set "_user_tex_pc="
 set "VICTORY_MENU_FILE=%root%victory-settings.txt"
 if exist "%VICTORY_MENU_FILE%" (
   for /f "usebackq eol=# tokens=1,* delims==" %%a in ("%VICTORY_MENU_FILE%") do call :apply_setting "%%a" "%%b"
@@ -246,6 +247,7 @@ if not "%VICTORY_MENU_FRAMEGEN%"=="0" (
     )
     if not "%VICTORY_THIN%"=="1" set "VICTORY_ASYNC_SUBMIT=1"
     if not defined _user_tex_room set "VICTORY_TEXTURE_ROOM_PERCENT=78"
+    if not defined _user_tex_pc set "VICTORY_TEXTURES_IN_PC_PERCENT=65"
   ) else (
     echo Note: Frame Generation needs DLSS upscaling ON in F1 ^(currently OFF^).
   )
@@ -313,4 +315,5 @@ if not defined _k goto :eof
 if /i not "%_k:~0,8%"=="VICTORY_" goto :eof
 set "%_k%=%~2"
 if /i "%_k%"=="VICTORY_TEXTURE_ROOM_PERCENT" set "_user_tex_room=1"
+if /i "%_k%"=="VICTORY_TEXTURES_IN_PC_PERCENT" set "_user_tex_pc=1"
 goto :eof
