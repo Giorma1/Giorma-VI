@@ -260,25 +260,35 @@ pub(super) enum Mode {
     Off,
     Auto,
     Both,
+    /// Native PlayStation HID only (used when `VICTORY_INPUT_MODE=dualsense`).
+    HidOnly,
 }
 
 /// `VICTORY_DUALSENSE`, named before the DualShock 4 was read and kept for
 /// both: 0 reads no PlayStation pad, 1 reads them beside XInput's pads, and
-/// anything else only while XInput lists none.
+/// anything else only while XInput lists none. `VICTORY_INPUT_MODE=dualsense`
+/// selects native HID priority; `VICTORY_INPUT_MODE=keyboard` turns pads off.
 #[cfg(windows)]
 pub(super) fn mode() -> Mode {
-    static MODE: std::sync::LazyLock<Mode> =
-        std::sync::LazyLock::new(|| match std::env::var("VICTORY_DUALSENSE").as_deref() {
+    static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
+        match super::input_mode() {
+            super::InputMode::Keyboard => return Mode::Off,
+            super::InputMode::DualSense => return Mode::HidOnly,
+            super::InputMode::Auto | super::InputMode::Gamepad => {}
+        }
+        match std::env::var("VICTORY_DUALSENSE").as_deref() {
             Ok("0") => Mode::Off,
             Ok("1") => Mode::Both,
             _ => Mode::Auto,
-        });
+        }
+    });
     *MODE
 }
 
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
+/// In `HidOnly` mode, ignore XInput and expose native HID pads directly.
 pub(super) fn slots(
     mode: Mode,
     mut xinput: [Option<PadState>; super::PADS],
@@ -288,6 +298,9 @@ pub(super) fn slots(
     if mode == Mode::Off || mode == Mode::Auto && xinput.iter().any(Option::is_some) {
         assigned.fill(None);
         return xinput;
+    }
+    if mode == Mode::HidOnly {
+        xinput = [None; super::PADS];
     }
     let pads = hid();
     for (slot, owner) in xinput.iter_mut().zip(assigned.iter_mut()) {

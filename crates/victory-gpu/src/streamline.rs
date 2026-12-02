@@ -511,12 +511,33 @@ pub fn init(asked: &Asked) -> Available {
         );
     }
     let fsr_framegen = asked.fsr_framegen && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
+    let hags = hags_enabled();
+    let hags_disabled = hags == Some(false);
+    let mfg_unlocker = std::env::var_os("VICTORY_MFG_UNLOCKER").is_some_and(|v| v == "1")
+        || std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let adapter_info = default_adapter();
+    let adapter = adapter_info.as_ref().map(|a| a.0.clone()).unwrap_or_default();
+    if asked.framegen && hags_disabled {
+        tracing::warn!(
+            "DLSS Frame Generation requires Windows Hardware-Accelerated GPU Scheduling (HAGS), which is currently disabled (HwSchMode != 2). Enable it in Windows Settings > System > Display > Graphics > Default graphics settings and reboot."
+        );
+    }
+    if (asked.framegen || asked.fsr_framegen)
+        && let Some(vram_mb) = adapter_info.as_ref().map(|a| a.2 >> 20).filter(|&mb| mb > 0 && mb <= 6656)
+    {
+        tracing::info!(
+            vram_mb,
+            "Frame generation requested on a ~6 GB VRAM GPU: keeping Series S 720p and reduced texture room (VICTORY_TEXTURE_ROOM_PERCENT) is recommended; if VRAM is tight, turn Frame Generation OFF in F1."
+        );
+    }
     let _ = FACTS.set(Facts {
-        adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
+        adapter,
         no_dlss,
         files_missing,
         dlss_fg_asked: asked.framegen,
         dlss_fg_supported: available.framegen,
+        hags_disabled,
+        mfg_unlocker,
         fsr_asked: asked.fsr_framegen,
         fsr_loaded: fsr_framegen,
         fsr_needs_dlss,
@@ -533,6 +554,10 @@ struct Facts {
     files_missing: bool,
     dlss_fg_asked: bool,
     dlss_fg_supported: bool,
+    /// Windows Hardware-Accelerated GPU Scheduling (HwSchMode) is explicitly disabled.
+    hags_disabled: bool,
+    /// MFG Unlocker mod was requested / loaded.
+    mfg_unlocker: bool,
     fsr_asked: bool,
     fsr_loaded: bool,
     /// FSR 3 frame generation was asked and stays off: DLSS upscaling is not running.
@@ -585,17 +610,20 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
     if no_dlss_fg {
         lines.push(if f.files_missing {
             "DLSS FRAME GEN: NVIDIA DLSS FILES NOT FOUND"
+        } else if f.hags_disabled && (dlss_framegen_card(&f.adapter) || f.mfg_unlocker) {
+            "DLSS FRAME GEN: ENABLE WINDOWS HAGS AND REBOOT"
         } else if dlss_framegen_card(&f.adapter) {
             "DLSS FRAME GEN: UNAVAILABLE (CHECK HAGS AND LOG)"
+        } else if f.mfg_unlocker {
+            "DLSS FRAME GEN: MFG UNLOCKER FAILED (SEE LOG)"
         } else {
             "DLSS FRAME GEN: NOT ON THIS CARD (RTX 40 AND UP)"
         }.into());
     }
-    if dlss_live && !f.adapter.is_empty() && !dlss_framegen_card(&f.adapter) {
-        // An RTX 20 or 30 with DLSS Frame Generation: a mod beside victory.exe (MFG Unlocker,
-        // as winmm.dll) answers for the card; how many frames it gives, Streamline says.
+    if dlss_live && (f.mfg_unlocker || (!f.adapter.is_empty() && !dlss_framegen_card(&f.adapter))) {
+        // RTX 20/30 (or RTX 40 with MFG Unlocker): unlocked by a mod; Backspace opens its menu.
         lines.push("FRAME GEN: DLSS, UNLOCKED BY A MOD (F1 MENU: 2X-6X)".into());
-        lines.push("NVIDIA DOES NOT SUPPORT IT: IF IT FAILS, REMOVE IT".into());
+        lines.push("BACKSPACE OPENS MFG MENU (TURN OFF IN F1 IF BAD)".into());
     } else if dlss_live {
         lines.push("FRAME GEN: DLSS, SUPPORTED HERE (F1 MENU: 2X-6X)".into());
         lines.push("MORE THAN 2X NEEDS AN RTX 50 CARD".into());
@@ -805,12 +833,37 @@ pub fn dlss_framegen_card(name: &str) -> bool {
     model.len() == 4 && (model.starts_with("40") || model.starts_with("50"))
 }
 
+/// Whether Windows Hardware-Accelerated GPU Scheduling (HAGS) is enabled
+/// (`HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\HwSchMode == 2`).
+/// `None` if the registry value is absent or unreadable.
+pub fn hags_enabled() -> Option<bool> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let key: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers".encode_utf16().chain(Some(0)).collect();
+    let name: Vec<u16> = "HwSchMode".encode_utf16().chain(Some(0)).collect();
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated UTF-16 key/value names and DWORD output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value == 2)
+}
+
 /// The card the host device is made on (`hardware_adapter`; else the first
-/// adapter, where a device made with no adapter named is), its name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+/// adapter, where a device made with no adapter named is), its name, LUID, and dedicated VRAM bytes.
+fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID, u64)> {
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
         // SAFETY: a plain DXGI query.
-        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid));
+        return unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid, d.DedicatedVideoMemory as u64));
     }
     // SAFETY: plain DXGI queries.
     unsafe {
@@ -818,7 +871,7 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
         let adapter = factory.EnumAdapters1(0).ok()?;
         let desc = adapter.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
+        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid, desc.DedicatedVideoMemory as u64))
     }
 }
 
@@ -1941,10 +1994,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     if on != calls.framegen_on || times != calls.framegen_times {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
-        // than this card and driver generate (the state says how many: 5 on an RTX 50).
+        // than this card and driver generate (the state says how many: 5 on an RTX 50). Clamp
+        // both when turning ON and OFF so turning OFF after asking 3X-6X on a 2X card never fails.
         let mut generated = wanted.max(2) - 1;
-        if on
-            && generated > 1
+        if generated > 1
             && let Some(get_state) = functions.dlssg_get_state
         {
             let mut state = abi::DlssgState::default();

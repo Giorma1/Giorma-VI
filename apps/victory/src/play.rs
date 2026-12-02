@@ -143,11 +143,14 @@ const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 5] = ["off", "dlaa", "quality", "balanced", "performance"];
-/// The Series S scene heights the F1 menu offers and the DLSS mode of each: the picture
-/// is 1920x1080, the scene that mode's share of it (720: the game's own size, and what
-/// it stays at without DLSS: the title's own FidelityFX path from 540 stopped it at the
-/// start, 0xc0000094, a division by zero in the title, 2026-11-28).
-const S_SIZES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
+/// Series S output heights offered by the F1 menu (`VICTORY_OUTPUT`): 720p (1280x720),
+/// 936p (1664x936), and 1080p (1920x1080, stock Series S output). Legacy saved values
+/// `626`/`540` map cleanly to `720`.
+const S_SIZES: [(&str, Option<&str>); 3] = [
+    ("720", Some("1280x720")),
+    ("936", Some("1664x936")),
+    ("1080", None),
+];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -247,13 +250,13 @@ fn has_streamline(dir: &Path) -> bool {
 }
 
 /// The folder with NVIDIA's files: the one `VICTORY_STREAMLINE_DIR` names,
-/// where `get-dlss` puts them, or beside this program (a repository's
-/// `nvidia-sdk`, or the files themselves).
+/// where `get-dlss` puts them, or beside this program / repository root.
 fn streamline_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = nvidia_home().ok().map(|d| d.join("Streamline").join("bin").join("x64"));
+    let repo = here.parent().and_then(Path::parent).map(|r| r.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
     let beside = [here.join("nvidia-sdk").join("Streamline").join("bin").join("x64"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_streamline(d))
+    named.into_iter().chain(ours).chain(beside).chain(repo).find(|d| has_streamline(d))
 }
 
 /// Where `victory get-fsr` puts AMD's files.
@@ -266,13 +269,14 @@ fn has_fsr(dir: &Path) -> bool {
 }
 
 /// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
-/// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
-/// a repository's `amd-sdk`, or the files themselves).
+/// where `get-fsr` puts them, or beside this program / repository root.
 fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
     let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = amd_home().ok();
+    let repo_sdk = here.parent().and_then(Path::parent).map(|r| r.join("amd-sdk").join("FidelityFX").join("bin"));
+    let repo_ffx = here.parent().and_then(Path::parent).map(|r| r.join("fidelityfx"));
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
+    named.into_iter().chain(ours).chain(beside).chain(repo_sdk).chain(repo_ffx).find(|d| has_fsr(d))
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -293,19 +297,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let mut dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
-    // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
-    // two matched); not saved yet, it is the DLSS mode's.
-    let s_res = saved("VICTORY_MENU_S_RES")
-        .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
-        .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
-        .map_or("720", |(h, _)| *h);
-    if series_s
-        && dlss != "off"
-        && let Some((_, mode)) = S_SIZES.iter().find(|(h, _)| *h == s_res)
-    {
-        dlss = *mode;
-    }
+    let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    // Series S output size: 720 (1280x720), 936 (1664x936), or 1080 (stock 1920x1080),
+    // independent of DLSS mode. Legacy saved values 626/540 map to 720.
+    let s_res = match saved("VICTORY_MENU_S_RES") {
+        Some("720" | "626" | "540") => "720",
+        Some("936") => "936",
+        Some("1080") => "1080",
+        _ => "720",
+    };
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
@@ -383,10 +383,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
     // For the menu: what it shows as the current choices.
+    if series_s
+        && dlss_on
+        && let Some((_, Some(output))) = S_SIZES.iter().find(|(h, _)| *h == s_res)
+    {
+        s.entry("VICTORY_OUTPUT".to_owned()).or_insert_with(|| (*output).to_owned());
+    }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
     set("VICTORY_MENU_RES", res);
-    set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "720" });
+    set("VICTORY_MENU_S_RES", if dlss_on { s_res } else { "1080" });
     set("VICTORY_MENU_DLSS", if dlss_on { dlss } else { "off" });
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
@@ -654,17 +660,101 @@ fn mfg_dll() -> Option<PathBuf> {
     Some(dll)
 }
 
-/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] with the option on) into
-/// this process, before the layer makes its device or loads Streamline: it wraps NVIDIA's frame
-/// generation from there, as it would loaded by Windows in place of `winmm.dll`. It writes its
-/// own logs and settings (`RTXMFG-...`) beside the program; Backspace opens its menu.
-pub(crate) fn load_mfg() {
+/// Loads MFG Unlocker (`VICTORY_MFG_UNLOCKER_DLL`, set by [`prepare`] or
+/// [`ensure_runtime_deps`] with the option on) into this process, before the
+/// layer makes its device or loads Streamline: it wraps NVIDIA's frame
+/// generation from there, as it would loaded by Windows in place of `winmm.dll`.
+/// It writes its own logs and settings (`RTXMFG-...`) beside the program;
+/// Backspace opens its menu.
+pub(crate) fn load_mfg() -> bool {
     let Some(dll) = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").filter(|v| !v.is_empty()).map(PathBuf::from) else {
-        return;
+        return false;
     };
     match victory_hle::streamline::load_mod("MFG Unlocker (F1, MFG UNLOCKER)", &dll) {
-        Ok(()) => println!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display()),
-        Err(code) => println!("MFG Unlocker did not load (Windows error {code}): running without it."),
+        Ok(()) => {
+            println!("MFG Unlocker loaded ({}). DLSS Multi Frame Generation unlocked — press Backspace in-game to open its menu.", dll.display());
+            true
+        }
+        Err(code) => {
+            println!("MFG Unlocker did not load (Windows error {code}): running without it.");
+            false
+        }
+    }
+}
+
+/// Ensures optional runtime dependencies requested via environment variables
+/// (`victory run`, used by `Play-Lite.cmd` and other scripts) are fetched and
+/// loaded before D3D12 / Streamline initialize:
+/// 1. NVIDIA Streamline DLLs when `VICTORY_DLSS=1` or `VICTORY_FRAMEGEN=1`.
+/// 2. MFG Unlocker (`VICTORY_MFG_UNLOCKER=1` or `VICTORY_MFG_UNLOCKER_DLL`),
+///    auto-downloaded with SHA-256 verification and loaded BEFORE DXGI/D3D12/Streamline.
+/// 3. AMD FidelityFX FSR 3 DLLs when `VICTORY_FSR_FRAMEGEN=1` and needed for this card/mode.
+///
+/// Called single-threaded from `Command::Run` right before `run::run`.
+pub(crate) fn ensure_runtime_deps() {
+    let here = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let env_on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+
+    // 1. NVIDIA Streamline (DLSS upscaling / DLSS Frame Generation)
+    let want_dlss = env_on("VICTORY_DLSS") || env_on("VICTORY_FRAMEGEN");
+    if want_dlss {
+        let mut dir = streamline_dir(&here);
+        if dir.is_none()
+            && let Ok(to) = nvidia_home()
+        {
+            println!("DLSS / Frame Generation enabled: downloading NVIDIA Streamline files (~70 MB, once)...");
+            if let Err(e) = fetch(&to) {
+                println!("{e:#}");
+            }
+            dir = streamline_dir(&here);
+        }
+        if let Some(dir) = dir {
+            // SAFETY: called single-threaded before run::run starts any background threads.
+            unsafe { std::env::set_var("VICTORY_STREAMLINE_DIR", &dir) };
+        }
+    }
+
+    // 2. MFG Unlocker (loaded BEFORE DXGI/D3D12/Streamline so it hooks DLSS Frame Generation)
+    let want_mfg = env_on("VICTORY_MFG_UNLOCKER")
+        || std::env::var_os("VICTORY_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let mut mfg_loaded = false;
+    if want_mfg {
+        let existing = std::env::var_os("VICTORY_MFG_UNLOCKER_DLL")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        if existing.is_none()
+            && let Some(dll) = mfg_dll()
+        {
+            // SAFETY: single-threaded startup before run::run.
+            unsafe { std::env::set_var("VICTORY_MFG_UNLOCKER_DLL", &dll) };
+        }
+        mfg_loaded = load_mfg();
+    }
+
+    // 3. AMD FSR 3 FidelityFX DLLs (auto-downloaded if missing and needed)
+    if env_on("VICTORY_FSR_FRAMEGEN") {
+        let mut dir = fidelityfx_dir(&here);
+        if dir.is_none() {
+            let fg_type = std::env::var("VICTORY_MENU_FG_TYPE").unwrap_or_default().trim().to_ascii_lowercase();
+            let chosen_fsr = fg_type == "fsr";
+            let card = victory_hle::streamline::adapter_name().unwrap_or_default();
+            let needs_fsr = chosen_fsr || (!mfg_loaded && !victory_hle::streamline::dlss_framegen_card(&card));
+            if needs_fsr && let Ok(to) = amd_home() {
+                println!("AMD FSR 3 Frame Generation enabled: downloading AMD FidelityFX DLLs (~30 MB, SHA-256 verified, once)...");
+                if let Err(e) = fetch_fsr(&to) {
+                    println!("{e:#}");
+                }
+                dir = fidelityfx_dir(&here);
+            }
+        }
+        if let Some(dir) = dir {
+            // SAFETY: single-threaded startup before run::run.
+            unsafe { std::env::set_var("VICTORY_FIDELITYFX_DIR", &dir) };
+        }
     }
 }
 
@@ -860,9 +950,11 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
-    // bindings in `bindings.ini` here, written with the defaults the first time; a
-    // VICTORY_MNK_BINDINGS already set (--set) names another file.
-    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
+    // bindings in `bindings.ini` here, written with the defaults the first time; skipped when
+    // explicit Gamepad or DualSense input mode is active.
+    let input_mode = s.get("VICTORY_INPUT_MODE").map(|v| v.trim().to_ascii_lowercase());
+    let controller_only = matches!(input_mode.as_deref(), Some("gamepad" | "xbox" | "xinput" | "controller" | "dualsense" | "playstation" | "ps" | "hid"));
+    if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !controller_only && !s.contains_key("VICTORY_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
         if !file.is_file() {
             let _ = std::fs::write(&file, MNK_BINDINGS);
@@ -1142,31 +1234,33 @@ mod tests {
     fn the_series_s_picture_sets_the_scene() {
         let get = |s: &BTreeMap<String, String>, k: &str| s.get(k).cloned();
         let s_menu = |more: &str| parse_menu(&format!("VICTORY_MENU_CONSOLE=series-s\r\n{more}"));
-        // not saved yet: the DLSS mode's size, and the mode as it was
+        // Default Series S output is 720p (1280x720), independent of DLSS mode.
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=balanced\r\n"), Some(Path::new("x")));
-        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("626"));
+        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"));
+        assert_eq!(get(&s, "VICTORY_OUTPUT").as_deref(), Some("1280x720"));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("balanced"));
-        // 540 with DLSS: its performance mode, whatever the DLSS line held
+        // 936p sets 1664x936 while preserving chosen DLSS mode.
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=936\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_OUTPUT").as_deref(), Some("1664x936"));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        // Legacy saved 540/626 maps cleanly to 720p without overriding DLSS mode.
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=quality\r\nVICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
-        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("performance"));
-        assert_eq!(get(&s, "VICTORY_MENU_DLSS").as_deref(), Some("performance"));
-        assert_eq!(get(&s, "VICTORY_FSR_PATH"), None);
-        // DLAA is 1080
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
-        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_MENU_S_RES").as_deref()), (Some("dlaa"), Some("1080")));
-        // without DLSS (off, or no NVIDIA files): the game's 720, never the title's FidelityFX path
-        for (more, dir) in [("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n", Some(Path::new("x"))), ("VICTORY_MENU_S_RES=540\r\n", None)] {
+        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"));
+        assert_eq!(get(&s, "VICTORY_OUTPUT").as_deref(), Some("1280x720"));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        // 1080p leaves VICTORY_OUTPUT unset (stock 1920x1080).
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\nVICTORY_MENU_S_RES=1080\r\n"), Some(Path::new("x")));
+        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_MENU_S_RES").as_deref(), get(&s, "VICTORY_OUTPUT").as_deref()), (Some("dlaa"), Some("1080"), None));
+        // Without DLSS (off, or no NVIDIA files): stock 1080p, no VICTORY_OUTPUT override.
+        for (more, dir) in [("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n", Some(Path::new("x"))), ("VICTORY_MENU_S_RES=720\r\n", None)] {
             let (s, _) = settings(&options(), &s_menu(more), dir);
-            assert_eq!((get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_FSR_PATH"), get(&s, "VICTORY_DLSS_MODE")), (None, None, None));
-            assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"));
+            assert_eq!((get(&s, "VICTORY_DLSS"), get(&s, "VICTORY_OUTPUT"), get(&s, "VICTORY_DLSS_MODE")), (None, None, None));
+            assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("1080"));
         }
-        // 720 without DLSS: the game as it is
-        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=720\r\n"), None);
-        assert_eq!((get(&s, "VICTORY_FSR_PATH"), get(&s, "VICTORY_DLSS_MODE")), (None, None));
         // Series X: the Series S size changes nothing
-        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
+        let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=936\r\n"), Some(Path::new("x")));
         assert!(!series_s);
-        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_FSR_PATH")), (Some("quality"), None));
+        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_OUTPUT").as_deref()), (Some("quality"), None));
     }
 
     #[test]

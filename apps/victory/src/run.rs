@@ -141,13 +141,25 @@ pub fn run(
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }
-    if asked.any() {
-        println!(
-            "upscaling      DLSS {}, frame generation {}{}",
-            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
-            if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
-            upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
-        );
+    if asked.any() || asked.fsr_framegen {
+        let dlss_status = if available.dlss {
+            "on"
+        } else if asked.dlss {
+            "asked, not available"
+        } else {
+            "off"
+        };
+        let fg_status = if available.framegen {
+            "on (DLSS)"
+        } else if available.fsr_framegen {
+            "on (AMD FSR 3)"
+        } else if asked.framegen || asked.fsr_framegen {
+            "asked, not available"
+        } else {
+            "off"
+        };
+        let scale_note = upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default();
+        println!("upscaling      DLSS {dlss_status}, frame generation {fg_status}{scale_note}");
     }
     // A folder in place of the executable: the title's executable in it (reading a folder
     // as a file fails with "Access is denied", which says nothing of the mistake).

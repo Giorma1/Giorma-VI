@@ -91,9 +91,16 @@ fn shown_name(name: &str) -> String {
 /// The setting that turns MFG Unlocker on, and what is said of it while it is picked.
 const MFG: &str = "VICTORY_MFG_UNLOCKER";
 const ABOUT_MFG: [&str; 3] = [
-    "A MOD, NOT OURS: DLSS FRAME GEN ON RTX 20 AND 30 CARDS.",
-    "ON: DOWNLOADED FROM ITS GITHUB AT THE NEXT START, THEN RUN.",
-    "NVIDIA DOES NOT SUPPORT IT. IF THE GAME FAILS, TURN IT OFF.",
+    "MOD: DLSS MULTI FRAME GEN ON RTX 20, 30 AND 40 CARDS.",
+    "ON: DOWNLOADED AND LOADED AT START. BACKSPACE OPENS ITS",
+    "MENU. NVIDIA DOES NOT SUPPORT IT. TURN OFF IF IT FAILS.",
+];
+/// Input mode selection: Auto, Xbox/XInput gamepad, native DualSense HID, or Keyboard only.
+const INPUT_MODE: &str = "VICTORY_INPUT_MODE";
+const ABOUT_INPUT_MODE: [&str; 3] = [
+    "AUTO: XBOX GAMEPAD, DUALSENSE, AND KEYBOARD ALL WORK.",
+    "GAMEPAD: XBOX/XINPUT ONLY (DISABLES MOUSE AND KEYBOARD).",
+    "DUALSENSE: NATIVE PS HID. KEYBOARD: KEYBOARD/MOUSE ONLY.",
 ];
 /// The DLSS setting, and what is said while it is picked on in a start without NVIDIA's files.
 const DLSS: &str = "VICTORY_MENU_DLSS";
@@ -115,14 +122,10 @@ const FRAMEGEN: &str = "VICTORY_MENU_FRAMEGEN";
 const CONSOLE: &str = "VICTORY_MENU_CONSOLE";
 const X_RES: &str = "VICTORY_MENU_RES";
 const S_RES: &str = "VICTORY_MENU_S_RES";
-/// The Series S scene sizes and the DLSS mode of each (the picture is 1920x1080). Only DLSS
-/// changes it: the title's own FidelityFX path from 540 stopped it at the start (0xc0000094,
-/// a division by zero in the title, 2026-11-28), so with DLSS off the scene stays at 720.
-const S_MODES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
 const ABOUT_S_RES: [&str; 3] = [
-    "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: THIS SETS ITS MODE (1080 IS",
-    "DLAA, 720 QUALITY, 626 BALANCED, 540 PERFORMANCE).",
+    "SERIES S OUTPUT SIZE: 1280X720, 1664X936, OR 1920X1080.",
+    "720P USES THE LEAST VRAM (BEST FOR 6 GB CARDS).",
+    "WITH DLSS OFF, SERIES S RUNS AT 1920X1080.",
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
@@ -153,11 +156,12 @@ const ITEMS: &[Item] = &[
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
     Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
-    Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
+    Item { var: MFG, label: "MFG UNLOCKER (RTX 20-40)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
+    Item { var: INPUT_MODE, label: "INPUT MODE", values: &[("", "AUTO"), ("gamepad", "GAMEPAD (XBOX)"), ("dualsense", "DUALSENSE (NATIVE)"), ("keyboard", "KEYBOARD ONLY")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
     // Keys and sensitivity in bindings.ini in %LOCALAPPDATA%\victory (apps\victory\src\play.rs).
     Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: UNSET_ON, live: false },
@@ -168,7 +172,7 @@ const ITEMS: &[Item] = &[
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (FASTEST)"), ("936", "1664X936"), ("1080", "1920X1080 (SHARPEST)")], live: false },
     // The layer's switches.
     Item { var: "VICTORY_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")], live: false },
-    Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("1.5", "1.5"), ("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
     Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
@@ -189,7 +193,7 @@ const ITEMS: &[Item] = &[
     // draw with it and frames were slower (14 a second with it, 21 to 28 without): switches for it and for
     // what goes with it. Frame generation needs the line of submissions: without THIN, ASYNC SUBMIT gives it.
     Item { var: "VICTORY_THIN", label: "THIN LISTS (HEADS MAY BE MISSING)", values: ON_UNSET, live: false },
-    Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
+    Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("16", "16"), ("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
 ];
 /// The lines after the settings.
@@ -358,12 +362,23 @@ fn shown_value(item: &Item, value: &str) -> String {
 
 /// Keys pressed, gathered on a thread of their own every 10 ms: a frame
 /// lasts 50 ms and more, and a short press would fall between two frames.
+/// Also polls physical gamepad navigation (`crate::MENU_PAD_BITS`) while the
+/// F1 menu is open so controller users can navigate every setting and action.
 fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
             const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const PAD_MAP: [(u32, u16, bool); 6] = [
+                (crate::MENU_PAD_UP, VK_UP, true),
+                (crate::MENU_PAD_DOWN, VK_DOWN, true),
+                (crate::MENU_PAD_LEFT, VK_LEFT, true),
+                (crate::MENU_PAD_RIGHT, VK_RIGHT, true),
+                (crate::MENU_PAD_CONFIRM, VK_RETURN, false),
+                (crate::MENU_PAD_BACK, VK_ESCAPE, false),
+            ];
             let mut was = [false; WATCHED.len()];
+            let mut pad_held = [0u16; PAD_MAP.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let mut process = 0;
@@ -377,6 +392,23 @@ fn keys() -> &'static Mutex<Vec<u16>> {
                         keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
                     }
                     was[i] = down;
+                }
+                let pad_bits = if ours && crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+                    crate::MENU_PAD_BITS.load(Ordering::Relaxed)
+                } else {
+                    0
+                };
+                for (i, &(bit, vk, repeat)) in PAD_MAP.iter().enumerate() {
+                    if pad_bits & bit != 0 {
+                        let ticks = pad_held[i];
+                        let fire = ticks == 0 || (repeat && ticks >= 35 && (ticks - 35).is_multiple_of(12));
+                        if fire {
+                            keys().lock().unwrap_or_else(|e| e.into_inner()).push(vk);
+                        }
+                        pad_held[i] = ticks.saturating_add(1);
+                    } else {
+                        pad_held[i] = 0;
+                    }
                 }
             }
         });
@@ -485,6 +517,10 @@ pub(super) struct Menu {
     at: usize,
     note: String,
     changed: bool,
+    /// True immediately after RESET until the user changes another setting, so
+    /// pressing SAVE AND RESTART NOW right after RESET does not re-create the
+    /// deleted settings file with stale diffs.
+    just_reset: bool,
     /// What the buffer holds: the frame-rate line, or (none) the menu's lines.
     painted: Option<String>,
     buffers: Option<Buffers>,
@@ -498,6 +534,31 @@ pub(super) struct Menu {
     binds: Option<binds::Binds>,
 }
 
+fn initial_value(item: &Item) -> String {
+    if item.var == "VICTORY_FPS_LINE" {
+        return if fps_line_on().load(Ordering::Relaxed) { "1" } else { "0" }.to_owned();
+    }
+    if item.var == "VICTORY_PANEL" {
+        return if super::panel::shown().load(Ordering::Relaxed) { "1" } else { "0" }.to_owned();
+    }
+    let v = get(item.var);
+    if v.is_empty()
+        && index_of(item, "").is_none()
+        && matches!(
+            item.var,
+            "VICTORY_MENU_FRAMEGEN"
+                | "VICTORY_MENU_FG_TYPE"
+                | "VICTORY_MENU_CONSOLE"
+                | "VICTORY_MENU_RES"
+                | "VICTORY_MENU_S_RES"
+                | "VICTORY_MENU_FPS"
+        )
+    {
+        return item.values[0].0.to_owned();
+    }
+    v
+}
+
 impl Menu {
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
@@ -506,8 +567,22 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        let values: Vec<String> = ITEMS.iter().map(initial_value).collect();
+        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+    }
+
+    /// Syncs live toggles that can also be changed outside F1 (such as F3 for the stats panel).
+    fn sync_live(&mut self) {
+        if let Some(i) = ITEMS.iter().position(|it| it.var == "VICTORY_PANEL") {
+            let v = if super::panel::shown().load(Ordering::Relaxed) { "1" } else { "0" };
+            v.clone_into(&mut self.values[i]);
+            v.clone_into(&mut self.started[i]);
+        }
+        if let Some(i) = ITEMS.iter().position(|it| it.var == "VICTORY_FPS_LINE") {
+            let v = if fps_line_on().load(Ordering::Relaxed) { "1" } else { "0" };
+            v.clone_into(&mut self.values[i]);
+            v.clone_into(&mut self.started[i]);
+        }
     }
 
     fn open() -> bool {
@@ -552,8 +627,8 @@ impl Menu {
         let at = rows.iter().position(|r| *r == self.at).unwrap_or(0);
         let first = at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
-            "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
+            "SETTINGS                      F1/ESC/B CLOSES".to_owned(),
+            "UP/DOWN/DPAD PICK  LEFT/RIGHT CHANGE  ENTER/A".to_owned(),
             String::new(),
         ];
         for &row in &rows[first..(first + ROWS).min(total)] {
@@ -580,6 +655,8 @@ impl Menu {
             ABOUT_IMPORT
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == INPUT_MODE) {
+            ABOUT_INPUT_MODE
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
@@ -668,34 +745,13 @@ impl Menu {
         let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
         let next = if now < 0 { if step > 0 { 0 } else { n - 1 } } else { (now + step).rem_euclid(n) };
         self.values[i] = item.values[next as usize].0.to_owned();
+        self.just_reset = false;
         if live(item) {
             self.apply_live(i);
         }
         self.note.clear();
         if item.var == FRAMEGEN && !live(item) && !matches!(self.values[i].as_str(), "" | "0") {
             "RESTART REQUIRED TO ENABLE FRAME GENERATION".clone_into(&mut self.note);
-        }
-        self.match_series_s(item.var);
-    }
-
-    /// On Series S the scene's size and DLSS's mode are one choice: a change of either
-    /// (`changed`) sets the other. DLSS off is the game's 720, and 720 picked leaves it off.
-    fn match_series_s(&mut self, changed: &str) {
-        let (Some(dlss), Some(res)) = (ITEMS.iter().position(|i| i.var == DLSS), ITEMS.iter().position(|i| i.var == S_RES)) else {
-            return;
-        };
-        if self.value(CONSOLE) != "series-s" {
-            return;
-        }
-        let off = matches!(self.values[dlss].as_str(), "" | "off");
-        if changed == DLSS {
-            let size = S_MODES.iter().find(|(_, m)| *m == self.values[dlss]).map_or("720", |(s, _)| *s);
-            size.clone_into(&mut self.values[res]);
-        } else if changed == S_RES
-            && !(off && self.values[res] == "720")
-            && let Some((_, mode)) = S_MODES.iter().find(|(s, _)| *s == self.values[res])
-        {
-            (*mode).clone_into(&mut self.values[dlss]);
         }
     }
 
@@ -723,6 +779,10 @@ impl Menu {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
+        if self.just_reset {
+            self.note = "RESET KEPT. DEFAULTS AT THE NEXT START".to_owned();
+            return true;
+        }
         let Some(path) = settings_file() else {
             self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
             return false;
@@ -778,12 +838,12 @@ impl Menu {
         };
         let play = play.to_string_lossy().replace('\'', "''");
         let args = get("VICTORY_MENU_ARGS");
-        // The preload is asked by VICTORY_PRELOAD=1, which both launchers read (victory.exe's is
-        // `--preload`, the script's `-Preload`: the script's flag given to victory.exe was refused,
-        // and the window closed before it could be read, 2026-11-27). A launcher that fails keeps
-        // its window until Enter.
+        let pid = std::process::id();
+        // Wait for this process to exit cleanly before launching the new one (no overlapping
+        // processes or stale file handles). Preload is asked by VICTORY_PRELOAD=1, which both
+        // launchers read. A launcher that fails keeps its window until Enter.
         let command = format!(
-            "Start-Sleep 3; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
+            "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; {}& '{play}' {args}; if ($LASTEXITCODE) {{ Read-Host 'The start failed (see above). Press Enter to close this window' }}",
             if preload { "$env:VICTORY_PRELOAD='1'; " } else { "" }
         );
         match new_console(&format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"{}\"", command.replace('"', "\\\""))) {
@@ -908,6 +968,8 @@ impl Menu {
         if let Some(path) = settings_file() {
             let _ = std::fs::remove_file(path);
         }
+        self.started = self.values.clone();
+        self.just_reset = true;
         self.note = "RESET. PLAY DEFAULTS AT THE NEXT START".to_owned();
     }
 
@@ -952,6 +1014,7 @@ impl Menu {
                 self.picking = false;
                 self.binds = None;
                 if !open {
+                    self.sync_live();
                     self.read_imports();
                 }
                 self.changed = true;
@@ -1158,9 +1221,37 @@ mod binds {
     }
 
     impl Binds {
-        /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
+        /// The file the game was started with (`VICTORY_MNK_BINDINGS`), or `bindings.ini`
+        /// when `VICTORY_MNK=1` is active (excluding explicit gamepad / DualSense modes).
         pub(super) fn open() -> Option<Binds> {
-            let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
+            let input_mode = std::env::var("VICTORY_INPUT_MODE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase());
+            if matches!(input_mode.as_deref(), Some("gamepad" | "xbox" | "xinput" | "controller" | "dualsense" | "playstation" | "ps" | "hid")) {
+                return None;
+            }
+            let file = if let Some(path) = std::env::var_os("VICTORY_MNK_BINDINGS").filter(|v| !v.is_empty()) {
+                PathBuf::from(path)
+            } else if std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1") {
+                let mut candidates = Vec::new();
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(dir) = exe.parent()
+                {
+                    candidates.push(dir.join("bindings.ini"));
+                    if let Some(repo) = dir.parent().and_then(|p| p.parent()) {
+                        candidates.push(repo.join("bindings.ini"));
+                    }
+                }
+                if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+                    candidates.push(PathBuf::from(home).join("bindings.ini"));
+                }
+                if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                    candidates.push(PathBuf::from(base).join("victory").join("bindings.ini"));
+                }
+                candidates.into_iter().find(|p| p.is_file())?
+            } else {
+                return None;
+            };
             let text = std::fs::read_to_string(&file).ok()?;
             Some(Binds { file, text, at: 0, waiting: None })
         }
@@ -1300,7 +1391,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -1308,7 +1399,7 @@ mod tests {
         assert!(text.contains("VICTORY_MENU_DLSS=quality"), "{text}");
         assert_eq!(menu.note, "SAVED. APPLIES WHEN VICTORY.EXE STARTS THE GAME");
         // Every note fits the box and has its letters.
-        for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE"] {
+        for note in [menu.note.as_str(), "SAVED. ON NOW", "SAVED. APPLIES AT THE NEXT START", "NO FOLDER FOR THE SETTINGS FILE", "RESET KEPT. DEFAULTS AT THE NEXT START"] {
             assert!(note.len() <= COLUMNS as usize, "{note}");
             assert!(note.bytes().all(|c| glyph(c) != glyph(b'#')), "{note}");
         }
@@ -1317,7 +1408,7 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
@@ -1332,7 +1423,7 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
@@ -1353,6 +1444,8 @@ mod tests {
                     assert_eq!(about, ABOUT_IMPORT);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
+                } else if at < ITEMS.len() && ITEMS[at].var == INPUT_MODE {
+                    assert_eq!(about, ABOUT_INPUT_MODE);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {
                     assert_eq!(about, ABOUT_S_RES);
                 } else {
@@ -1370,6 +1463,7 @@ mod tests {
             assert!(line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
         assert!(ABOUT_MFG.iter().all(|l| l.len() <= COLUMNS as usize));
+        assert!(ABOUT_INPUT_MODE.iter().all(|l| l.len() <= COLUMNS as usize));
         for line in ABOUT_NO_DLSS {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|c| glyph(c) != glyph(b'#')), "{line}");
         }
@@ -1404,7 +1498,7 @@ mod tests {
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
@@ -1419,26 +1513,15 @@ mod tests {
         assert!(shown(&menu, "SERIES S PICTURE") && !shown(&menu, "SERIES X PICTURE"));
         assert_eq!(menu.step(1), s);
         assert_eq!(menu.step(-1), console - 1);
-        // the size and DLSS's mode follow each other on Series S
+        // On Series S, output size (720/936/1080) and DLSS mode change independently.
         "quality".clone_into(&mut menu.values[dlss]);
         "720".clone_into(&mut menu.values[s]);
         menu.change(s, 1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("626", "balanced"));
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("936", "quality"));
         menu.change(s, 1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
-        menu.change(dlss, -2);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "quality"));
-        // DLSS off is 720, and 720 leaves it off; another size turns DLSS on at its mode
-        menu.change(dlss, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
-        menu.change(s, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("1080", "dlaa"));
-        "off".clone_into(&mut menu.values[dlss]);
-        "626".clone_into(&mut menu.values[s]);
-        menu.change(s, -1);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("720", "off"));
-        menu.change(s, 2);
-        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("1080", "quality"));
+        menu.change(dlss, 1);
+        assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("1080", "balanced"));
         menu.at = s;
         assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
         for line in ABOUT_S_RES {
@@ -1455,7 +1538,7 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
@@ -1477,7 +1560,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -1491,7 +1574,7 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, just_reset: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
             let lines = menu.lines();

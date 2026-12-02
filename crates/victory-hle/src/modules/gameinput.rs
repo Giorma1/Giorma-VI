@@ -251,7 +251,69 @@ fn fallback(keys: &[KeyState]) -> PadState {
 /// the mouse's speed averaged over `VICTORY_MOUSE_SMOOTH_MS` (60 by default;
 /// 0: the last poll alone), and any motion pushes it at least past the
 /// title's dead zone (`VICTORY_MOUSE_DEADZONE`, 0.2 of the stick by default).
+/// Input mode (`VICTORY_INPUT_MODE`):
+/// - `Auto` (default): Xbox/XInput (system + GameInput shim fallback), PlayStation HID,
+///   and keyboard (or MnK if enabled) all work together seamlessly.
+/// - `Keyboard`: keyboard / Mouse & Keyboard only (gamepads ignored).
+/// - `Gamepad`: XInput / standard gamepad priority; MnK and mouse-look disabled.
+/// - `DualSense`: native PlayStation HID (DualSense / DualShock 4) priority; MnK and mouse-look disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputMode {
+    Auto,
+    Keyboard,
+    Gamepad,
+    DualSense,
+}
+
+pub(super) fn input_mode() -> InputMode {
+    static MODE: LazyLock<InputMode> = LazyLock::new(|| {
+        match std::env::var("VICTORY_INPUT_MODE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("keyboard" | "kb" | "mnk") => InputMode::Keyboard,
+            Some("gamepad" | "xbox" | "xinput" | "controller") => InputMode::Gamepad,
+            Some("dualsense" | "playstation" | "ps" | "hid") => InputMode::DualSense,
+            _ => InputMode::Auto,
+        }
+    });
+    *MODE
+}
+
+/// Converts a physical pad's D-pad, left stick, A and B into `victory_gpu::MENU_PAD_*` bits
+/// so controller users can navigate the F1 settings menu directly.
+#[cfg(windows)]
+fn menu_pad_bits(pad: &PadState) -> u32 {
+    const STICK_THRESHOLD: f32 = 0.55;
+    let mut bits = 0u32;
+    if pad.buttons & UP != 0 || pad.left_y > STICK_THRESHOLD {
+        bits |= victory_gpu::MENU_PAD_UP;
+    }
+    if pad.buttons & DOWN != 0 || pad.left_y < -STICK_THRESHOLD {
+        bits |= victory_gpu::MENU_PAD_DOWN;
+    }
+    if pad.buttons & LEFT != 0 || pad.left_x < -STICK_THRESHOLD {
+        bits |= victory_gpu::MENU_PAD_LEFT;
+    }
+    if pad.buttons & RIGHT != 0 || pad.left_x > STICK_THRESHOLD {
+        bits |= victory_gpu::MENU_PAD_RIGHT;
+    }
+    if pad.buttons & A != 0 {
+        bits |= victory_gpu::MENU_PAD_CONFIRM;
+    }
+    if pad.buttons & B != 0 {
+        bits |= victory_gpu::MENU_PAD_BACK;
+    }
+    bits
+}
+
 fn mouse_look(look: &mut Look, mouse: Option<&MouseState>, now: Instant) -> PadState {
+    if matches!(input_mode(), InputMode::Gamepad | InputMode::DualSense) {
+        *look = Look::default();
+        return PadState::default();
+    }
+    #[cfg(windows)]
+    if victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+        *look = Look::default();
+        return PadState::default();
+    }
     struct Set {
         on: bool,
         sens: f32,
@@ -410,6 +472,17 @@ fn kind(index: usize) -> u32 {
     } else {
         GAMEPAD_KIND
     }
+}
+
+/// Whether `id` is one of our devices' (`APP_LOCAL_DEVICE_ID`), for
+/// `XUserFindForDevice`.
+pub(crate) fn is_device_id(id: &[u8; 32]) -> bool {
+    (0..DEVICES).any(|i| Device::new(i).info.id == *id)
+}
+
+#[cfg(test)]
+pub(crate) fn a_device_id() -> [u8; 32] {
+    Device::new(0).info.id
 }
 
 impl Device {
@@ -685,7 +758,29 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse_look(&mut self.look, mouse.as_ref(), Instant::now()));
+        #[cfg(windows)]
+        let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+        #[cfg(not(windows))]
+        let menu_open = false;
+        #[cfg(windows)]
+        {
+            if menu_open {
+                let phys = pads.into_iter().flatten().fold(PadState::default(), merged);
+                victory_gpu::MENU_PAD_BITS.store(menu_pad_bits(&phys), Ordering::Relaxed);
+            } else {
+                victory_gpu::MENU_PAD_BITS.store(0, Ordering::Relaxed);
+            }
+        }
+        let stand_in = if menu_open {
+            PadState::default()
+        } else {
+            merged(fallback(&keys), mouse_look(&mut self.look, mouse.as_ref(), Instant::now()))
+        };
+        let pads = if menu_open {
+            pads.map(|p| p.map(|_| PadState::default()))
+        } else {
+            pads
+        };
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
@@ -1352,6 +1447,45 @@ mod host {
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
+    type GetState = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+    type SetState = unsafe extern "system" fn(u32, *const XINPUT_VIBRATION) -> u32;
+
+    /// Microsoft GameInput's XInput shim (`XInput1_3.dll`): on Windows 11 with
+    /// Microsoft GameInput installed, modern Xbox Series pads can return error
+    /// 1167 from system XInput while answering through GameInput's DLL. Enabled
+    /// automatically as a fallback unless `VICTORY_GAMEPAD_SHIM=0`.
+    fn gameinput_shim() -> Option<(GetState, SetState)> {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        static API: std::sync::OnceLock<Option<(GetState, SetState)>> = std::sync::OnceLock::new();
+        *API.get_or_init(|| {
+            if std::env::var_os("VICTORY_GAMEPAD_SHIM").is_some_and(|v| v == "0") {
+                return None;
+            }
+            // SAFETY: load Microsoft GameInput's XInput DLL if installed; keep loaded for
+            // the lifetime of the cached ABI-compatible function pointers.
+            unsafe {
+                let module = LoadLibraryW(windows_sys::w!(r"C:\Program Files\Microsoft GameInput\x64\XInput1_3.dll"));
+                if module.is_null() {
+                    return None;
+                }
+                match (
+                    GetProcAddress(module, c"XInputGetState".as_ptr().cast()),
+                    GetProcAddress(module, c"XInputSetState".as_ptr().cast()),
+                ) {
+                    (Some(get), Some(set)) => Some((
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetState>(get),
+                        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetState>(set),
+                    )),
+                    _ => {
+                        FreeLibrary(module);
+                        None
+                    }
+                }
+            }
+        })
+    }
+
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
         (XINPUT_GAMEPAD_BACK, VIEW),
@@ -1389,6 +1523,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        shim_slots: [bool; PADS],
+        logged_connected: [bool; PADS],
         mouse: MouseState,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
@@ -1397,17 +1533,72 @@ mod host {
 
     impl Host {
         fn xinput(&mut self, slot: usize) -> Option<PadState> {
-            if super::mnk::enabled() {
+            // Only ignore XInput when the user explicitly chose Keyboard-only or DualSense HID-only mode.
+            // In Auto and Gamepad modes, Xbox/XInput controllers ALWAYS work even if bindings.ini exists!
+            if matches!(super::input_mode(), super::InputMode::Keyboard | super::InputMode::DualSense) {
                 return None;
             }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
+            // Try system XInput first; if not connected, fall back to Microsoft GameInput's XInput shim.
             // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+            let sys_rc = unsafe { XInputGetState(slot as u32, &mut state) };
+            let mut through_shim = false;
+            let connected = if sys_rc == 0 {
+                true
+            } else if let Some((get, _)) = gameinput_shim() {
+                // SAFETY: room for the state.
+                if unsafe { get(slot as u32, &mut state) } == 0 {
+                    through_shim = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            self.shim_slots[slot] = through_shim;
+            if std::env::var_os("VICTORY_GAMEPAD_LOG").is_some_and(|v| v == "1") {
+                use std::sync::atomic::AtomicU8;
+                static SAID: AtomicU8 = AtomicU8::new(0);
+                if SAID.load(Ordering::Relaxed) & (1 << slot) == 0 {
+                    SAID.fetch_or(1 << slot, Ordering::Relaxed);
+                    if connected {
+                        tracing::info!(
+                            slot,
+                            through = if through_shim { "Microsoft GameInput XInput" } else { "system XInput" },
+                            buttons = format_args!("{:#x}", state.Gamepad.wButtons),
+                            left_x = state.Gamepad.sThumbLX,
+                            right_x = state.Gamepad.sThumbRX,
+                            "VICTORY_GAMEPAD_LOG: pad answered this slot"
+                        );
+                    } else {
+                        tracing::info!(
+                            slot,
+                            system = sys_rc,
+                            shim_available = gameinput_shim().is_some(),
+                            "VICTORY_GAMEPAD_LOG: no pad answered this slot"
+                        );
+                    }
+                }
+            }
+            if !connected {
+                if self.logged_connected[slot] {
+                    self.logged_connected[slot] = false;
+                    tracing::info!(slot, "Xbox/XInput controller disconnected");
+                }
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
+            }
+            if !self.logged_connected[slot] {
+                self.logged_connected[slot] = true;
+                tracing::info!(
+                    slot,
+                    provider = if through_shim { "Microsoft GameInput XInput" } else { "system XInput" },
+                    "Xbox/XInput controller connected"
+                );
             }
             self.empty_until[slot] = None;
             Some(convert(&state.Gamepad))
@@ -1429,7 +1620,7 @@ mod host {
         }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             // XInput first; HID PlayStation pads (PS4 and PS5) take the slots XInput leaves free
-            // (`VICTORY_DUALSENSE`: 0 off, 1 both).
+            // (`VICTORY_DUALSENSE`: 0 off, 1 both; `VICTORY_INPUT_MODE=dualsense`: native HID).
             if slot == 0 {
                 let xinput = std::array::from_fn(|slot| self.xinput(slot));
                 self.pads = super::playstation::slots(
@@ -1499,8 +1690,16 @@ mod host {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
             };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            // SAFETY: a valid vibration; route to whichever XInput provider owns this slot.
+            unsafe {
+                if self.shim_slots[slot]
+                    && let Some((_, set)) = gameinput_shim()
+                {
+                    set(slot as u32, &speeds);
+                } else {
+                    XInputSetState(slot as u32, &speeds);
+                }
+            }
         }
     }
 

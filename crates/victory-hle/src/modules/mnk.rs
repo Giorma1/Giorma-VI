@@ -117,9 +117,44 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+fn bindings_path() -> Option<std::path::PathBuf> {
+    // Explicit gamepad / DualSense modes always disable Mouse & Keyboard hooks so
+    // the cursor is never stolen and stick input never conflicts with a controller.
+    if matches!(super::input_mode(), super::InputMode::Gamepad | super::InputMode::DualSense) {
+        return None;
+    }
+    if std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "0") {
+        return None;
+    }
+    if let Some(file) = std::env::var_os("VICTORY_MNK_BINDINGS").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(file));
+    }
+    // If VICTORY_MNK=1 was set without an explicit bindings file path, locate bindings.ini
+    // beside the executable or in VICTORY_HOME / %LOCALAPPDATA%\victory.
+    if std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1") {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("bindings.ini"));
+            if let Some(repo) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(repo.join("bindings.ini"));
+            }
+        }
+        if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+            candidates.push(std::path::PathBuf::from(home).join("bindings.ini"));
+        }
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(std::path::PathBuf::from(base).join("victory").join("bindings.ini"));
+        }
+        return candidates.into_iter().find(|p| p.is_file());
+    }
+    None
+}
+
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
-    match std::fs::read_to_string(file)
+    let file = bindings_path()?;
+    match std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|s| parse(&s))
     {

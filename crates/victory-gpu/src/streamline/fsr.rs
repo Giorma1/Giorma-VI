@@ -303,15 +303,41 @@ pub(crate) fn asked_from_env() -> bool {
     std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
 }
 
-/// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
+fn has_dlls(dir: &Path) -> bool {
+    dir.join(LOADER).is_file() && dir.join(FRAMEGEN).is_file()
+}
+
+/// Searches `VICTORY_FIDELITYFX_DIR`, `%VICTORY_HOME%\amd-fidelityfx`,
+/// `%LOCALAPPDATA%\victory\amd-fidelityfx`, `<exe>\fidelityfx`,
+/// `<exe>\amd-sdk\FidelityFX\bin`, `<repo>\amd-sdk\FidelityFX\bin`, and `<exe>`.
 pub(crate) fn dir_from_env() -> PathBuf {
-    match std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("fidelityfx")))
-            .unwrap_or_else(|| PathBuf::from("fidelityfx")),
+    if let Some(dir) = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(home).join("amd-fidelityfx"));
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(base).join("victory").join("amd-fidelityfx"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("fidelityfx"));
+        candidates.push(dir.join("amd-sdk").join("FidelityFX").join("bin"));
+        if let Some(repo) = dir.parent().and_then(Path::parent) {
+            candidates.push(repo.join("amd-sdk").join("FidelityFX").join("bin"));
+            candidates.push(repo.join("fidelityfx"));
+        }
+        candidates.push(dir.to_path_buf());
+    }
+    candidates
+        .iter()
+        .find(|d| has_dlls(d))
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+        .unwrap_or_else(|| PathBuf::from("fidelityfx"))
 }
 
 /// Loads AMD's DLLs from `dir` (signatures checked first); whether they are in.
@@ -883,6 +909,8 @@ mod tests {
             files_missing: false,
             dlss_fg_asked: true,
             dlss_fg_supported,
+            hags_disabled: false,
+            mfg_unlocker: false,
             fsr_asked: true,
             fsr_loaded,
             fsr_needs_dlss: !dlss,
@@ -919,9 +947,21 @@ mod tests {
                 && !rtx40_unavailable.contains("NOT ON THIS CARD"),
             "{rtx40_unavailable}"
         );
+        // A supported card with HAGS explicitly disabled tells the user to enable HAGS and reboot.
+        let mut rtx40_no_hags = facts(true, false, false, false);
+        rtx40_no_hags.adapter = "NVIDIA GeForce RTX 4080".into();
+        rtx40_no_hags.hags_disabled = true;
+        let rtx40_no_hags = lines(rtx40_no_hags, false, false);
+        assert!(rtx40_no_hags.contains("ENABLE WINDOWS HAGS AND REBOOT"), "{rtx40_no_hags}");
         // RTX 20/30 with DLSS frame generation running: a mod unlocked it (MFG Unlocker).
         let unlocked = lines(facts(true, true, true, false), true, false);
-        assert!(unlocked.contains("UNLOCKED BY A MOD") && !unlocked.contains("SUPPORTED HERE"), "{unlocked}");
+        assert!(unlocked.contains("UNLOCKED BY A MOD") && unlocked.contains("BACKSPACE") && !unlocked.contains("SUPPORTED HERE"), "{unlocked}");
+        // RTX 40 with MFG Unlocker active also announces unlocked status + Backspace menu.
+        let mut rtx40_mfg = facts(true, true, true, false);
+        rtx40_mfg.adapter = "NVIDIA GeForce RTX 4070".into();
+        rtx40_mfg.mfg_unlocker = true;
+        let rtx40_mfg = lines(rtx40_mfg, true, false);
+        assert!(rtx40_mfg.contains("UNLOCKED BY A MOD") && rtx40_mfg.contains("BACKSPACE"), "{rtx40_mfg}");
         // RTX 20/30 on Series X with DLSS: FSR 3 instead, 2X.
         let rtx30 = lines(facts(true, false, true, false), false, true);
         assert!(rtx30.contains("NOT ON THIS CARD") && rtx30.contains("FSR 3") && rtx30.contains("2X"));

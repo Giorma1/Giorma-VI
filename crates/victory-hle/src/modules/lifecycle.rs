@@ -152,13 +152,23 @@ struct MouseCapture {
 static MOUSE_CAPTURE: std::sync::LazyLock<Mutex<MouseCapture>> =
     std::sync::LazyLock::new(|| Mutex::new(MouseCapture::default()));
 
+fn mouse_capture_allowed() -> bool {
+    enabled("VICTORY_MOUSE_CAPTURE")
+        && !matches!(
+            super::gameinput::input_mode(),
+            super::gameinput::InputMode::Gamepad | super::gameinput::InputMode::DualSense
+        )
+}
+
 fn capture_mouse(hwnd: HWND, active: bool) {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return; }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    let allowed = mouse_capture_allowed() && !menu_open;
     // SAFETY: runs on the window thread; local geometry, balanced cursor count.
     unsafe {
+        if active && !allowed && state.window == 0 { return; }
         if active && !wm::GetParent(hwnd).is_null() { return; }
-        let active = active && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
+        let active = active && allowed && wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0;
         if !active {
             if state.window == hwnd as usize {
                 wm::ClipCursor(std::ptr::null());
@@ -186,7 +196,9 @@ fn capture_mouse(hwnd: HWND, active: bool) {
 }
 
 pub(super) fn captured_mouse_delta() -> Option<(i64, i64)> {
-    if !enabled("VICTORY_MOUSE_CAPTURE") { return None; }
+    if !mouse_capture_allowed() || victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut state = MOUSE_CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: sampling and warping serialize with capture/focus messages.
     unsafe {
@@ -387,6 +399,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if matches!(message, wm::WM_SETCURSOR | wm::WM_MOUSEMOVE) && mouse_capture_allowed() {
+        let menu = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+        capture_mouse(hwnd, !menu);
+    }
     if message == wm::WM_SETCURSOR
         && (lparam as u16) == wm::HTCLIENT as u16
         && super::gameinput::mnk::enabled()

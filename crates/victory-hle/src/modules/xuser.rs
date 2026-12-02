@@ -278,9 +278,14 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+/// The default user is signed in silently, and the system's devices are
+/// that user's (`XUserAddAsync`): every device `gameinput` hands out.
+extern "system" fn find_for_device(_: This, device: *const [u8; 32], out: *mut Handle) -> HRESULT {
+    // SAFETY: the title passes its APP_LOCAL_DEVICE_ID (null tolerated).
+    match unsafe { device.as_ref() } {
+        Some(id) => found(super::gameinput::is_device_id(id), out),
+        None => xasync::E_INVALIDARG,
+    }
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
@@ -437,5 +442,19 @@ mod tests {
             xasync::XAsyncGetStatus(&mut block, true),
             FAILED_TO_GET_TOKEN
         );
+    }
+
+    #[test]
+    fn devices_from_gameinput_pair_to_the_signed_in_user() {
+        type FindForDevice = extern "system" fn(This, *const [u8; 32], *mut Handle) -> HRESULT;
+        let find = slot::<FindForDevice>(&DEVICE_OBJECT, 0x18);
+        let this: This = &DEVICE_OBJECT;
+        let known = super::super::gameinput::a_device_id();
+        let mut handle = std::ptr::null();
+        assert_eq!(find(this, &known, &mut handle), S_OK);
+        assert!(!handle.is_null());
+        let unknown = [0u8; 32];
+        assert_eq!(find(this, &unknown, &mut handle), USER_NOT_FOUND);
+        assert_eq!(find(this, std::ptr::null(), &mut handle), xasync::E_INVALIDARG);
     }
 }

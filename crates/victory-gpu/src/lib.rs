@@ -46,9 +46,17 @@ mod book;
 mod heap_marks;
 #[cfg(windows)]
 mod host;
-/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
-/// (read by the input module).
+/// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard, mouse or pad
+/// meanwhile (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Physical gamepad navigation bits published by `victory-hle` while the F1 menu is open.
+pub static MENU_PAD_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub const MENU_PAD_UP: u32 = 1 << 0;
+pub const MENU_PAD_DOWN: u32 = 1 << 1;
+pub const MENU_PAD_LEFT: u32 = 1 << 2;
+pub const MENU_PAD_RIGHT: u32 = 1 << 3;
+pub const MENU_PAD_CONFIRM: u32 = 1 << 4;
+pub const MENU_PAD_BACK: u32 = 1 << 5;
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
