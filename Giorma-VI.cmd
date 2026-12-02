@@ -3,8 +3,8 @@ setlocal EnableExtensions
 rem Giorma-VI launcher (formerly VIctory-Didgori / VIctory-Lite): settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
 rem See README.md, "Giorma-VI". Usage, any of:
 rem   - put this folder's files into your own dump's folder (beside game_scarlett_master.exe) and run it
-rem   - Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
-rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
+rem   - Giorma-VI.cmd "D:\your\dump\game_scarlett_master.exe"
+rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Giorma-VI.cmd
 rem First time: Setup-Lite.cmd (shaders), play once to the first scene, then Build-Pipelines.cmd.
 
 set "root=%~dp0"

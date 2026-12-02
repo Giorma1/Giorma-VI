@@ -683,7 +683,7 @@ pub(crate) fn load_mfg() -> bool {
 }
 
 /// Ensures optional runtime dependencies requested via environment variables
-/// (`victory run`, used by `Play-Lite.cmd` and other scripts) are fetched and
+/// (`victory run`, used by `Giorma-VI.cmd` and other scripts) are fetched and
 /// loaded before D3D12 / Streamline initialize:
 /// 1. NVIDIA Streamline DLLs when `VICTORY_DLSS=1` or `VICTORY_FRAMEGEN=1`.
 /// 2. MFG Unlocker (`VICTORY_MFG_UNLOCKER=1` or `VICTORY_MFG_UNLOCKER_DLL`),

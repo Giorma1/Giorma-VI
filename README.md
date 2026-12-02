@@ -23,7 +23,7 @@ This repository holds **no game files**. You need your own copy; see
 
 Measured on **ASUS ROG Zephyrus M15** (Windows 11, Intel i7-10750H 6 cores, **NVIDIA RTX 2060
 Mobile 6 GB** with Intel UHD Optimus, **16 GB RAM**, NVMe SSD). Series S
-profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
+profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
 | Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
 |---|---|---|---|---|---|
@@ -35,16 +35,16 @@ profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
   - `VICTORY_SPAN_FIX=1` keeps non-overlapping small (<4 KB) texture descriptors in `HEAD` instead of dropping them, fixing black painted lockers and small prop surfaces.
   - `VICTORY_SPECULAR_FLOOR=1` applies a room-estimate floor to the denoised indirect specular target after `CS_UpdateHistory`, fixing pitch-black bare indoor metals (toilets, metal fixtures) while keeping real reflections.
 - **Xbox / XInput & DualSense controller support fixed:**
-  - `Play-Lite.cmd` no longer forces `VICTORY_MNK_BINDINGS` over user settings, and XInput controllers work in `AUTO` mode even when `bindings.ini` exists.
+  - `Giorma-VI.cmd` no longer forces `VICTORY_MNK_BINDINGS` over user settings, and XInput controllers work in `AUTO` mode even when `bindings.ini` exists.
   - Added automatic Microsoft GameInput XInput shim fallback (`C:\Program Files\Microsoft GameInput\x64\XInput1_3.dll`) on Windows 11, proper `XUserFindForDevice` user pairing, and full controller navigation inside the F1 menu (D-pad / Left Stick, A to confirm, B to go back/close) without leaking inputs to the game.
   - Added **`INPUT MODE`** to F1 (`AUTO`, `GAMEPAD (XBOX)`, `DUALSENSE (NATIVE)`, `KEYBOARD ONLY`).
-- **Every F1 menu option & `Play-Lite.cmd` persistence fixed:**
-  - `Play-Lite.cmd` now clears stale inherited `VICTORY_*` variables on `SAVE AND RESTART NOW`, seeds Lite defaults first, and applies `victory-settings.txt` over them so every F1 toggle (and `RESET ALL TO PLAY DEFAULTS`) persists reliably.
+- **Every F1 menu option & `Giorma-VI.cmd` persistence fixed:**
+  - `Giorma-VI.cmd` now clears stale inherited `VICTORY_*` variables on `SAVE AND RESTART NOW`, seeds Lite defaults first, and applies `victory-settings.txt` over them so every F1 toggle (and `RESET ALL TO PLAY DEFAULTS`) persists reliably.
   - Fixed `FRAME RATE CAP: NONE (1000)` (no longer leaves the game locked to 30 fps), `PRELOAD SHADERS`, Series S `720 / 936 / 1080` picture selection, Series X `1440 / 1080to1440 / 4k`, live F3 stats sync, and clean PID-aware restarts (no hanging old console window).
 - **Frame Generation working from F1 (DLSS FG, AMD FSR 3 FG, and MFG Unlocker):**
   - **Native DLSS Frame Generation** (2x on RTX 40, 2x–6x on RTX 50) with fixed ON/OFF frame-count clamping.
   - **AMD FSR 3 Frame Generation** (2x on RTX 20/30 with DLSS upscaling ON), with automatic SHA-256-verified download of AMD FidelityFX DLLs when enabled in F1.
-  - **MFG Unlocker** (`MFG UNLOCKER (RTX 20-40)` in F1) now auto-downloads (SHA-256 verified) and loads `MFGUnlocker.dll` before D3D12/Streamline when launching through `Play-Lite.cmd` — tested working on the RTX 2060 Mobile 6 GB (press **Backspace** in-game to open its menu).
+  - **MFG Unlocker** (`MFG UNLOCKER (RTX 20-40)` in F1) now auto-downloads (SHA-256 verified) and loads `MFGUnlocker.dll` before D3D12/Streamline when launching through `Giorma-VI.cmd` — tested working on the RTX 2060 Mobile 6 GB (press **Backspace** in-game to open its menu).
   - Clear Windows HAGS check (`ENABLE WINDOWS HAGS AND REBOOT`) and automatic `VICTORY_TEXTURE_ROOM_PERCENT=78` VRAM headroom when Frame Gen is on. Both Frame Generation and MFG Unlocker stay **OFF by default** in the first-run Lite preset for 6 GB stability.
 - **Updating from `v2026.11.31`:** replace the files; `Setup-Lite.cmd` and `Build-Pipelines.cmd` are not needed again.
 
@@ -145,8 +145,8 @@ Each is its own commit:
   Tab holster, C look behind, M map. The title drives with the triggers, so
   **V switches to a driving layout** where W accelerates and S brakes/reverses
   (`DriveToggle` in `bindings.ini`).
-- **The F1 menu works with `Play-Lite.cmd`**: the menu saved its choices to
-  a file no launcher of ours read. `Play-Lite.cmd` now applies it at every
+- **The F1 menu works with `Giorma-VI.cmd`**: the menu saved its choices to
+  a file no launcher of ours read. `Giorma-VI.cmd` now applies it at every
   start, maps its DLSS, picture size and frame-rate cap,
   and SAVE AND RESTART starts it again. The picture sizes are the title's
   own (the patch refuses others).
@@ -186,18 +186,18 @@ Each is its own commit:
   raises pitch-black pixels in the denoised indirect specular history after
   `CS_UpdateHistory` using the room estimate (fixing black bare indoor metals).
 - **Controller, F1 menu & Frame Generation fixes** (`victory-hle`, `victory-gpu`,
-  `apps/victory`, `Play-Lite.cmd`): `VICTORY_INPUT_MODE` (`auto` / `gamepad` /
+  `apps/victory`, `Giorma-VI.cmd`): `VICTORY_INPUT_MODE` (`auto` / `gamepad` /
   `dualsense` / `keyboard`), unblocked XInput in `AUTO` mode, Microsoft GameInput
   XInput shim fallback, `XUserFindForDevice` pairing, F1 controller navigation
   via `MENU_PAD_BITS`, mouse-capture release while F1 is open, clean `VICTORY_*`
-  reset/precedence and PID-aware restarts in `Play-Lite.cmd`, pre-D3D12 loading
+  reset/precedence and PID-aware restarts in `Giorma-VI.cmd`, pre-D3D12 loading
   and SHA-256 auto-fetch of NVIDIA Streamline / AMD FSR 3 FidelityFX / MFG
   Unlocker in `victory run`, Windows HAGS detection, and ON/OFF DLSS-G
   frame-count clamping.
 
 ### Settings
 
-`Play-Lite.cmd` sets each of these; every one was measured in the same
+`Giorma-VI.cmd` sets each of these; every one was measured in the same
 scripted 5-8 minute run against the one before:
 
 | Setting | Why | Measured |
@@ -248,11 +248,11 @@ without diagnostics (no gain seen in 53 minutes of play).
 2. Run `Get-NVIDIA-DLSS.cmd` once (NVIDIA's DLSS files from NVIDIA's GitHub,
    about 70 MB). Without them the game runs at 1080p without DLSS, slower.
 3. Run `Setup-Lite.cmd` once: it translates the game's shaders (a few minutes).
-4. Run `Play-Lite.cmd` and play until the first scene, then close the game.
+4. Run `Giorma-VI.cmd` and play until the first scene, then close the game.
 5. Run `Build-Pipelines.cmd` once: it builds every pipeline the game uses (up to
    an hour; it goes on where it stopped). Without it most of the world is drawn
    black for minutes while pipelines compile.
-6. Play with `Play-Lite.cmd`.
+6. Play with `Giorma-VI.cmd`.
 
 **Controls:** Xbox controllers (XInput / GameInput) and DualSense work out of the
 box in `AUTO` input mode (including D-pad / Left Stick / A / B inside the F1
@@ -283,7 +283,7 @@ and reverses (press V again on foot).
 - **Controls:** `INPUT MODE` (`AUTO`, `GAMEPAD (XBOX)`, `DUALSENSE (NATIVE)`,
   `KEYBOARD ONLY`), `MOUSE AND KEYBOARD`, `MOUSE CAPTURE`, and `KEY BINDINGS`.
 - Left/Right (or D-pad) changes a line; **`SAVE AND RESTART NOW`** applies it.
-  Choices are saved in `victory-settings.txt` beside `Play-Lite.cmd` (or use
+  Choices are saved in `victory-settings.txt` beside `Giorma-VI.cmd` (or use
   `RESET ALL TO PLAY DEFAULTS` in F1).
 
 The first start of a new build can be black or slow for a few minutes while
@@ -300,14 +300,14 @@ open world**: let them play.
 2. Build: `cargo build --locked --release -p victory` (or `--profile diag -p victory --features diagnostics` for diagnostics).
 3. Copy `victory.example.toml` to `victory.toml` and set `game_dir` to your own copy.
 4. Get NVIDIA's DLSS files once: `Get-NVIDIA-DLSS.cmd` (from NVIDIA's GitHub).
-   Without them `Play-Lite.cmd` runs at 1080p without DLSS.
+   Without them `Giorma-VI.cmd` runs at 1080p without DLSS.
 5. Translate the shaders once (a few minutes):
    `target\diag\victory.exe shaders "<your copy>\shaders.rpf" --jobs 6`
 6. Play once to the first scene with
-   `Play-Lite.cmd "<your copy>\game_scarlett_master.exe"`, close it, then build
+   `Giorma-VI.cmd "<your copy>\game_scarlett_master.exe"`, close it, then build
    every pipeline the game knows (about an hour on 6 cores; it goes on where it
    stopped): `target\diag\victory.exe warm --jobs 6`
-7. Play with `Play-Lite.cmd`. Without a pad: WASD move, mouse or IJKL camera,
+7. Play with `Giorma-VI.cmd`. Without a pad: WASD move, mouse or IJKL camera,
    left/right mouse button triggers, Enter A, Backspace B, X/Y, Q/E bumpers,
    Esc menu. An Xbox pad works too.
 
@@ -329,7 +329,7 @@ and [docs/](docs/).
 | Letting cutscenes play to the end | |
 | The F1 menu, SAVE AND RESTART | |
 
-If it crashes: start `Play-Lite.cmd` again; the game continues from your last save.
+If it crashes: start `Giorma-VI.cmd` again; the game continues from your last save.
 
 - **Loading a save from the pause menu, or starting a new game from it, crashes** (the device is lost), in
   every VIctory build tested, VIctory-NVIDIA as shipped too: the GPU reads the

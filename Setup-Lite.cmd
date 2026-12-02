@@ -2,11 +2,11 @@
 setlocal EnableExtensions
 rem VIctory-Didgori first-time setup, in two steps:
 rem   1. Setup-Lite.cmd        translates the game's shaders (a few minutes)
-rem   2. play once with Play-Lite.cmd until the first scene, close the game, then
+rem   2. play once with Giorma-VI.cmd until the first scene, close the game, then
 rem      Build-Pipelines.cmd  builds every pipeline the game uses (up to an hour; it goes on
 rem                            where it stopped if you close it). Without this, most of the world
 rem                            is drawn black for minutes while pipelines compile.
-rem The game is found as Play-Lite.cmd finds it: beside these files, VICTORY_GAME_DIR, or the
+rem The game is found as Giorma-VI.cmd finds it: beside these files, VICTORY_GAME_DIR, or the
 rem path of game_scarlett_master.exe as the second argument.
 
 set "root=%~dp0"
@@ -38,7 +38,7 @@ if /i "%~1"=="warm" (
   echo Translating the game's shaders with %jobs% jobs. This takes a few minutes.
   "%exe%" shaders "%gamedir%shaders.rpf" --jobs %jobs%
   echo.
-  echo Done. Now play once with Play-Lite.cmd until the first scene, close it, and run:
+  echo Done. Now play once with Giorma-VI.cmd until the first scene, close it, and run:
   echo   Build-Pipelines.cmd
 )
 set "rc=%errorlevel%"
