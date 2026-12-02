@@ -46,7 +46,7 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
   - **AMD FSR 3 Frame Generation** (2x on RTX 20/30 with DLSS upscaling ON), with automatic SHA-256-verified download of AMD FidelityFX DLLs when enabled in F1.
   - **MFG Unlocker** (`MFG UNLOCKER (RTX 20-40)` in F1) now auto-downloads (SHA-256 verified) and loads `MFGUnlocker.dll` before D3D12/Streamline when launching through `Giorma-VI.cmd` — tested working on the RTX 2060 Mobile 6 GB (press **Backspace** in-game to open its menu).
   - Clear Windows HAGS check (`ENABLE WINDOWS HAGS AND REBOOT`) and automatic `VICTORY_TEXTURE_ROOM_PERCENT=78` VRAM headroom when Frame Gen is on. Both Frame Generation and MFG Unlocker stay **OFF by default** in the first-run Lite preset for 6 GB stability.
-- **Updating from `v2026.11.31`:** replace the files; `Setup-Lite.cmd` and `Build-Pipelines.cmd` are not needed again.
+- **Updating from `v2026.11.31`:** replace the files; `Setup-Giorma-VI.cmd` and `Build-Pipelines.cmd` are not needed again.
 
 ### Earlier: update 2 (2026-11-30, release `v2026.11.31`)
 
@@ -59,7 +59,7 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
   `watch.rs`); launcher: `VICTORY_CARD_AWAKE=0`, `VICTORY_PLACED_READS=1`,
   `VICTORY_FILL_TITLE=1`, `VICTORY_FAULT_UNLOCKED=1`, wider submission joining.
 - **The window fits the screen:** 1920x1080 (was 2560x1440).
-- **Updating from 2026-11-30:** replace the files; `Setup-Lite.cmd` and
+- **Updating from 2026-11-30:** replace the files; `Setup-Giorma-VI.cmd` and
   `Build-Pipelines.cmd` are not needed again.
 
 | | Detail |
@@ -247,7 +247,7 @@ without diagnostics (no gain seen in 53 minutes of play).
    and put its files into your own dump's folder, beside `game_scarlett_master.exe`.
 2. Run `Get-NVIDIA-DLSS.cmd` once (NVIDIA's DLSS files from NVIDIA's GitHub,
    about 70 MB). Without them the game runs at 1080p without DLSS, slower.
-3. Run `Setup-Lite.cmd` once: it translates the game's shaders (a few minutes).
+3. Run `Setup-Giorma-VI.cmd` once: it translates the game's shaders (a few minutes).
 4. Run `Giorma-VI.cmd` and play until the first scene, then close the game.
 5. Run `Build-Pipelines.cmd` once: it builds every pipeline the game uses (up to
    an hour; it goes on where it stopped). Without it most of the world is drawn

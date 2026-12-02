@@ -5,7 +5,7 @@ rem See README.md, "Giorma-VI". Usage, any of:
 rem   - put this folder's files into your own dump's folder (beside game_scarlett_master.exe) and run it
 rem   - Giorma-VI.cmd "D:\your\dump\game_scarlett_master.exe"
 rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Giorma-VI.cmd
-rem First time: Setup-Lite.cmd (shaders), play once to the first scene, then Build-Pipelines.cmd.
+rem First time: Setup-Giorma-VI.cmd (shaders), play once to the first scene, then Build-Pipelines.cmd.
 
 set "root=%~dp0"
 rem Prefer a freshly built cargo release binary in a source checkout; fall back to root victory.exe (release zip) or diag.

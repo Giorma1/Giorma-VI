@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 rem VIctory-Didgori first-time setup, in two steps:
-rem   1. Setup-Lite.cmd        translates the game's shaders (a few minutes)
+rem   1. Setup-Giorma-VI.cmd        translates the game's shaders (a few minutes)
 rem   2. play once with Giorma-VI.cmd until the first scene, close the game, then
 rem      Build-Pipelines.cmd  builds every pipeline the game uses (up to an hour; it goes on
 rem                            where it stopped if you close it). Without this, most of the world
