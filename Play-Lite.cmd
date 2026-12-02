@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
-rem VIctory-Didgori launcher (formerly VIctory-Lite): settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
-rem See README.md, "VIctory-Didgori". Usage, any of:
+rem Giorma-VI launcher (formerly VIctory-Didgori / VIctory-Lite): settings measured on a 16 GB RAM / 6 GB VRAM laptop (RTX 2060 Mobile).
+rem See README.md, "Giorma-VI". Usage, any of:
 rem   - put this folder's files into your own dump's folder (beside game_scarlett_master.exe) and run it
 rem   - Play-Lite.cmd "D:\your\dump\game_scarlett_master.exe"
 rem   - set VICTORY_GAME_DIR to the folder of your own dump and run Play-Lite.cmd
@@ -290,7 +290,7 @@ if "%VICTORY_MNK%"=="1" if not defined _ctrl_only set "_show_mnk=on"
 set "_show_mfg=off"
 if "%VICTORY_MFG_UNLOCKER%"=="1" set "_show_mfg=on"
 
-echo VIctory-Didgori (%exe%)
+echo Giorma-VI (%exe%)
 echo Profile: %VICTORY_MENU_CONSOLE% (%_show_pic%), DLSS %VICTORY_MENU_DLSS%, FG %VICTORY_MENU_FRAMEGEN%x (%VICTORY_MENU_FG_TYPE%), MFG %_show_mfg%, FPS cap %VICTORY_MENU_FPS%
 echo Input: %_show_input%, MnK %_show_mnk%  ^|  Log: %log%
 echo (Press F1 in-game to change any setting.)
