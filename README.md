@@ -19,7 +19,7 @@ kept close to it, see [Credits](#credits).
 This repository holds **no game files**. You need your own copy; see
 [docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-11-30)
+## Status (2026-12-02)
 
 Measured on **ASUS ROG Zephyrus M15** (Windows 11, Intel i7-10750H 6 cores, **NVIDIA RTX 2060
 Mobile 6 GB** with Intel UHD Optimus, **16 GB RAM**, NVMe SSD). Series S
@@ -27,9 +27,28 @@ profile, `Play-Lite.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
 | Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
 |---|---|---|---|---|---|
-| Yes | Yes | Yes | Yes (prison & open world) | **~13–14 fps** prison, up to 18 in lighter scenes (was ~10) / **~9–13 fps** open world (5–9 fps in busy places or while a new area loads) | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
+| Yes | Yes | Yes | Yes (prison & open world) | **~13–14 fps** prison, up to 18 in lighter scenes (was ~10) / **~9–13 fps** open world (5–9 fps in busy places or while a new area loads); **2×+ shown fps** with AMD FSR 3 FG or MFG Unlocker DLSS FG | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
 
-### What's new (2026-11-30, update 2: release `v2026.11.31`)
+### What's new (2026-12-02: release `v2026.12.02`)
+
+- **Black textures fixed (painted lockers & bare indoor metals):**
+  - `VICTORY_SPAN_FIX=1` keeps non-overlapping small (<4 KB) texture descriptors in `HEAD` instead of dropping them, fixing black painted lockers and small prop surfaces.
+  - `VICTORY_SPECULAR_FLOOR=1` applies a room-estimate floor to the denoised indirect specular target after `CS_UpdateHistory`, fixing pitch-black bare indoor metals (toilets, metal fixtures) while keeping real reflections.
+- **Xbox / XInput & DualSense controller support fixed:**
+  - `Play-Lite.cmd` no longer forces `VICTORY_MNK_BINDINGS` over user settings, and XInput controllers work in `AUTO` mode even when `bindings.ini` exists.
+  - Added automatic Microsoft GameInput XInput shim fallback (`C:\Program Files\Microsoft GameInput\x64\XInput1_3.dll`) on Windows 11, proper `XUserFindForDevice` user pairing, and full controller navigation inside the F1 menu (D-pad / Left Stick, A to confirm, B to go back/close) without leaking inputs to the game.
+  - Added **`INPUT MODE`** to F1 (`AUTO`, `GAMEPAD (XBOX)`, `DUALSENSE (NATIVE)`, `KEYBOARD ONLY`).
+- **Every F1 menu option & `Play-Lite.cmd` persistence fixed:**
+  - `Play-Lite.cmd` now clears stale inherited `VICTORY_*` variables on `SAVE AND RESTART NOW`, seeds Lite defaults first, and applies `victory-settings.txt` over them so every F1 toggle (and `RESET ALL TO PLAY DEFAULTS`) persists reliably.
+  - Fixed `FRAME RATE CAP: NONE (1000)` (no longer leaves the game locked to 30 fps), `PRELOAD SHADERS`, Series S `720 / 936 / 1080` picture selection, Series X `1440 / 1080to1440 / 4k`, live F3 stats sync, and clean PID-aware restarts (no hanging old console window).
+- **Frame Generation working from F1 (DLSS FG, AMD FSR 3 FG, and MFG Unlocker):**
+  - **Native DLSS Frame Generation** (2x on RTX 40, 2x–6x on RTX 50) with fixed ON/OFF frame-count clamping.
+  - **AMD FSR 3 Frame Generation** (2x on RTX 20/30 with DLSS upscaling ON), with automatic SHA-256-verified download of AMD FidelityFX DLLs when enabled in F1.
+  - **MFG Unlocker** (`MFG UNLOCKER (RTX 20-40)` in F1) now auto-downloads (SHA-256 verified) and loads `MFGUnlocker.dll` before D3D12/Streamline when launching through `Play-Lite.cmd` — tested working on the RTX 2060 Mobile 6 GB (press **Backspace** in-game to open its menu).
+  - Clear Windows HAGS check (`ENABLE WINDOWS HAGS AND REBOOT`) and automatic `VICTORY_TEXTURE_ROOM_PERCENT=78` VRAM headroom when Frame Gen is on. Both Frame Generation and MFG Unlocker stay **OFF by default** in the first-run Lite preset for 6 GB stability.
+- **Updating from `v2026.11.31`:** replace the files; `Setup-Lite.cmd` and `Build-Pipelines.cmd` are not needed again.
+
+### Earlier: update 2 (2026-11-30, release `v2026.11.31`)
 
 - **About 30% faster:** the prison goes from ~10 to ~13–14 fps (scripted cell-window
   benchmark: 98.1 → 77.3 ms a frame).
@@ -161,6 +180,20 @@ Each is its own commit:
   joining (`VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`,
   `VICTORY_LATE_WAIT_LISTS=512`), cutting prison scene frame time from 98.1 ms
   to 77.3 ms (~10 → ~13 fps, p95 138 → 84–94 ms).
+- **Black texture fixes for indoor props and metals** (`victory-gpu`):
+  `VICTORY_SPAN_FIX=1` preserves non-overlapping <4 KB descriptor spans under
+  `Rule::Start` (fixing black painted lockers), and `VICTORY_SPECULAR_FLOOR=1`
+  raises pitch-black pixels in the denoised indirect specular history after
+  `CS_UpdateHistory` using the room estimate (fixing black bare indoor metals).
+- **Controller, F1 menu & Frame Generation fixes** (`victory-hle`, `victory-gpu`,
+  `apps/victory`, `Play-Lite.cmd`): `VICTORY_INPUT_MODE` (`auto` / `gamepad` /
+  `dualsense` / `keyboard`), unblocked XInput in `AUTO` mode, Microsoft GameInput
+  XInput shim fallback, `XUserFindForDevice` pairing, F1 controller navigation
+  via `MENU_PAD_BITS`, mouse-capture release while F1 is open, clean `VICTORY_*`
+  reset/precedence and PID-aware restarts in `Play-Lite.cmd`, pre-D3D12 loading
+  and SHA-256 auto-fetch of NVIDIA Streamline / AMD FSR 3 FidelityFX / MFG
+  Unlocker in `victory run`, Windows HAGS detection, and ON/OFF DLSS-G
+  frame-count clamping.
 
 ### Settings
 
@@ -221,19 +254,37 @@ without diagnostics (no gain seen in 53 minutes of play).
    black for minutes while pipelines compile.
 6. Play with `Play-Lite.cmd`.
 
-Keys (`bindings.ini`, change them there): WASD move, mouse camera, left/right
-mouse shoot/aim, Shift run, Space jump, Ctrl crouch, R melee, F or E
-interact/enter vehicle, Q cover, Tab holster, C look behind, M map, Esc pause,
-F1 settings. **In a vehicle press V**: W accelerates, S brakes and reverses
-(press V again on foot). An Xbox pad works too.
+**Controls:** Xbox controllers (XInput / GameInput) and DualSense work out of the
+box in `AUTO` input mode (including D-pad / Left Stick / A / B inside the F1
+menu). To use full Mouse & Keyboard (`bindings.ini`, editable in F1 →
+`KEY BINDINGS`), turn **`MOUSE AND KEYBOARD`** ON in F1 and restart: WASD move,
+mouse camera, left/right mouse shoot/aim, Shift run, Space jump, Ctrl crouch, R
+melee, F or E interact/enter vehicle, Q cover, Tab holster, C look behind, M
+map, Esc pause, F1 settings. **In a vehicle press V**: W accelerates, S brakes
+and reverses (press V again on foot).
 
-**F1 menu** (in the game): DLSS (Quality, Balanced, Performance, DLAA, off),
-the picture size (1280x720, 1664x936, 1920x1080), the frame-rate cap,
-fullscreen, the light estimate and the other switches. Left/Right change a
-line; SAVE AND RESTART starts the game again with them (the picture size
-cannot change while the game runs). What F1 saves is in
-`victory-settings.txt` beside `Play-Lite.cmd`; delete it to go back to the
-defaults.
+**F1 menu** (in the game):
+- **DLSS & Picture:** DLSS (`QUALITY`, `BALANCED`, `PERFORMANCE`, `DLAA`, `OFF`),
+  Series S output (`1280x720`, `1664x936`, `1920x1080`) or Series X output
+  (`1440`, `1080to1440`, `4k`), FPS cap (`NONE`, `120`, `60`, `30`), fullscreen,
+  F3 stats panel, and all renderer switches.
+- **Frame Generation** (OFF by default for 6 GB stability; requires `DLSS` ON):
+  - **AMD FSR 3 (2X, safest on RTX 20/30):** set `FRAME GENERATION: 2X`,
+    `FRAME GEN TYPE: FSR 3 (OLDER CARDS)`, `MFG UNLOCKER: OFF`, then
+    `SAVE AND RESTART NOW` (auto-downloads AMD FidelityFX DLLs once, ~30 MB).
+  - **MFG Unlocker (DLSS FG 2X–6X on RTX 20/30/40):** ensure Windows
+    Hardware-Accelerated GPU Scheduling (HAGS) is ON, then set
+    `FRAME GENERATION: 2X` (or higher), `FRAME GEN TYPE: DLSS`,
+    `MFG UNLOCKER (RTX 20-40): ON`, and `SAVE AND RESTART NOW` (auto-downloads
+    and loads `MFGUnlocker.dll` automatically; press **Backspace** in-game to
+    open its overlay).
+  - **Native DLSS FG (RTX 40/50):** set `FRAME GENERATION: 2X` (2X–6X on RTX 50),
+    `FRAME GEN TYPE: AUTO` or `DLSS`, `MFG UNLOCKER: OFF`.
+- **Controls:** `INPUT MODE` (`AUTO`, `GAMEPAD (XBOX)`, `DUALSENSE (NATIVE)`,
+  `KEYBOARD ONLY`), `MOUSE AND KEYBOARD`, `MOUSE CAPTURE`, and `KEY BINDINGS`.
+- Left/Right (or D-pad) changes a line; **`SAVE AND RESTART NOW`** applies it.
+  Choices are saved in `victory-settings.txt` beside `Play-Lite.cmd` (or use
+  `RESET ALL TO PLAY DEFAULTS` in F1).
 
 The first start of a new build can be black or slow for a few minutes while
 your GPU driver builds its shaders; let it finish, the next starts are fast.
@@ -246,7 +297,7 @@ open world**: let them play.
 ## Building from source
 
 1. Install Rust (rustup) and Visual Studio's C++ build tools.
-2. Build: `cargo build --locked --profile diag -p victory --features diagnostics`
+2. Build: `cargo build --locked --release -p victory` (or `--profile diag -p victory --features diagnostics` for diagnostics).
 3. Copy `victory.example.toml` to `victory.toml` and set `game_dir` to your own copy.
 4. Get NVIDIA's DLSS files once: `Get-NVIDIA-DLSS.cmd` (from NVIDIA's GitHub).
    Without them `Play-Lite.cmd` runs at 1080p without DLSS.
@@ -298,8 +349,10 @@ If it crashes: start `Play-Lite.cmd` again; the game continues from your last sa
 - Busy places (the houses by the docks: 6,000-12,000 draws a frame) run at
   5-9 fps. Walls in shade and nights are dark: the stand-in for the
   ray-traced light does not reach them.
-- No frame generation: DLSS's needs an RTX 40/50, and MFG Unlocker (F1) did
-  not start it on the RTX 2060 here.
+- Frame generation (AMD FSR 3 2x and MFG Unlocker DLSS FG 2x–6x) is OFF by
+  default on 6 GB VRAM cards to keep VRAM headroom safe; turn it on in F1
+  (`DLSS` must stay ON, and DLSS FG / MFG Unlocker require Windows HAGS). On
+  6 GB VRAM, 2x at Series S 720p is recommended.
 - Stretched shapes: the window reach fixes most; a mesh whose streams lie
   more than 512 KB past its window can still show one for a frame.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
