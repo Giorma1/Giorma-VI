@@ -1,6 +1,6 @@
-# VIctory-Didgori
+# Giorma-VI
 
-*(formerly VIctory-Lite)*
+*(formerly VIctory-Didgori / VIctory-Lite)*
 
 **VIctory for low-memory PCs: 16 GB of RAM and a 6 GB NVIDIA card.**
 
@@ -243,7 +243,7 @@ without diagnostics (no gain seen in 53 minutes of play).
 
 ## Quick start (release zip)
 
-1. Download the zip from [Releases](https://github.com/didgori-1121/VIctory-Didgori/releases)
+1. Download the zip from [Releases](https://github.com/Giorma1/Giorma-VI/releases)
    and put its files into your own dump's folder, beside `game_scarlett_master.exe`.
 2. Run `Get-NVIDIA-DLSS.cmd` once (NVIDIA's DLSS files from NVIDIA's GitHub,
    about 70 MB). Without them the game runs at 1080p without DLSS, slower.
