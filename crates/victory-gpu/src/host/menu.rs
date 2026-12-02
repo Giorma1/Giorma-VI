@@ -95,6 +95,13 @@ const ABOUT_MFG: [&str; 3] = [
     "ON: DOWNLOADED AND LOADED AT START. BACKSPACE OPENS ITS",
     "MENU. NVIDIA DOES NOT SUPPORT IT. TURN OFF IF IT FAILS.",
 ];
+/// Standalone NVIDIA Reflex low latency (works with or without Frame Generation).
+const REFLEX: &str = "VICTORY_REFLEX";
+const ABOUT_REFLEX: [&str; 3] = [
+    "NVIDIA REFLEX LOW LATENCY (WORKS WITHOUT FRAME GEN).",
+    "ON: LOWERS INPUT LAG WITH ZERO EXTRA VRAM. ON + BOOST:",
+    "ALSO KEEPS GPU CLOCKS HIGH. NEEDS NVIDIA DLSS FILES.",
+];
 /// Input mode selection: Auto, Xbox/XInput gamepad, native DualSense HID, or Keyboard only.
 const INPUT_MODE: &str = "VICTORY_INPUT_MODE";
 const ABOUT_INPUT_MODE: [&str; 3] = [
@@ -157,6 +164,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "MFG UNLOCKER (RTX 20-40)", values: UNSET_ON, live: false },
+    Item { var: REFLEX, label: "NVIDIA REFLEX", values: &[("", "OFF"), ("1", "ON"), ("boost", "ON + BOOST")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
@@ -655,6 +663,8 @@ impl Menu {
             ABOUT_IMPORT
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == MFG) {
             ABOUT_MFG
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == REFLEX) {
+            ABOUT_REFLEX
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == INPUT_MODE) {
             ABOUT_INPUT_MODE
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
@@ -1444,6 +1454,8 @@ mod tests {
                     assert_eq!(about, ABOUT_IMPORT);
                 } else if at < ITEMS.len() && ITEMS[at].var == MFG {
                     assert_eq!(about, ABOUT_MFG);
+                } else if at < ITEMS.len() && ITEMS[at].var == REFLEX {
+                    assert_eq!(about, ABOUT_REFLEX);
                 } else if at < ITEMS.len() && ITEMS[at].var == INPUT_MODE {
                     assert_eq!(about, ABOUT_INPUT_MODE);
                 } else if at < ITEMS.len() && ITEMS[at].var == S_RES {

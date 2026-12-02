@@ -158,8 +158,9 @@ pub fn run(
         } else {
             "off"
         };
+        let reflex_note = if available.reflex { ", Reflex on" } else { "" };
         let scale_note = upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default();
-        println!("upscaling      DLSS {dlss_status}, frame generation {fg_status}{scale_note}");
+        println!("upscaling      DLSS {dlss_status}, frame generation {fg_status}{reflex_note}{scale_note}");
     }
     // A folder in place of the executable: the title's executable in it (reading a folder
     // as a file fails with "Access is denied", which says nothing of the mistake).

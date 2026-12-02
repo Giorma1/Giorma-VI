@@ -45,6 +45,7 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
   - **Native DLSS Frame Generation** (2x on RTX 40, 2x–6x on RTX 50) with fixed ON/OFF frame-count clamping.
   - **AMD FSR 3 Frame Generation** (2x on RTX 20/30 with DLSS upscaling ON), with automatic SHA-256-verified download of AMD FidelityFX DLLs when enabled in F1.
   - **MFG Unlocker** (`MFG UNLOCKER (RTX 20-40)` in F1) now auto-downloads (SHA-256 verified) and loads `MFGUnlocker.dll` before D3D12/Streamline when launching through `Giorma-VI.cmd` — tested working on the RTX 2060 Mobile 6 GB (press **Backspace** in-game to open its menu).
+  - **Standalone NVIDIA Reflex** (`NVIDIA REFLEX`: `OFF` / `ON` / `ON + BOOST` in F1) works with or without Frame Generation (including alongside AMD FSR 3) with zero extra FG VRAM.
   - Clear Windows HAGS check (`ENABLE WINDOWS HAGS AND REBOOT`) and automatic `VICTORY_TEXTURE_ROOM_PERCENT=78` VRAM headroom when Frame Gen is on. Both Frame Generation and MFG Unlocker stay **OFF by default** in the first-run Lite preset for 6 GB stability.
 - **Updating from `v2026.11.31`:** replace the files; `Setup-Giorma-VI.cmd` and `Build-Pipelines.cmd` are not needed again.
 

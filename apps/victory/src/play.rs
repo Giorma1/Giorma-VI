@@ -698,8 +698,11 @@ pub(crate) fn ensure_runtime_deps() {
         .unwrap_or_default();
     let env_on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
 
-    // 1. NVIDIA Streamline (DLSS upscaling / DLSS Frame Generation)
-    let want_dlss = env_on("VICTORY_DLSS") || env_on("VICTORY_FRAMEGEN");
+    // 1. NVIDIA Streamline (DLSS upscaling / DLSS Frame Generation / standalone Reflex)
+    let want_reflex = std::env::var("VICTORY_REFLEX")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "2" | "boost" | "on+boost"));
+    let want_dlss = env_on("VICTORY_DLSS") || env_on("VICTORY_FRAMEGEN") || want_reflex;
     if want_dlss {
         let mut dir = streamline_dir(&here);
         if dir.is_none()
