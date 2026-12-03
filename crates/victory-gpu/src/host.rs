@@ -3947,6 +3947,9 @@ fn dump_steps(runs: &[&HostList], parts: &[usize], air: &[(usize, usize)], numbe
         air.len(),
         air.iter().map(|r| r.1 - r.0).sum::<usize>() >> 10
     );
+    for &(from, to) in air.iter().take(160) {
+        tracing::info!("dump,   in the air, written: {from:#x}+{:#x} {}", to - from, crate::shadow::peek(from as u64, (to - from) as u64).map_or("none".into(), |s| name(&s)));
+    }
     for (n, list) in runs.iter().enumerate() {
         // Runs of refreshes, fills, textures and declared writes in one line each.
         let mut run = (0usize, 0usize, 0usize);
@@ -4032,6 +4035,42 @@ fn dump_steps(runs: &[&HostList], parts: &[usize], air: &[(usize, usize)], numbe
             run.2 += bytes;
         }
         say(&mut run);
+    }
+}
+
+/// Test aid: how the copies in `probed` (from, to) differ from title memory now, in 4 KB pages, and whether the journal knows.
+fn probe_copies(probed: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+    let number = STARTED.load(Ordering::Relaxed);
+    for (shadow, from, to) in probed {
+        let (start, len) = shadow.span();
+        let (start, end) = (start as usize, (start + len) as usize);
+        let (from, to) = ((*from).max(start), (*to).min(end));
+        let known = shadow.nothing_new(from, to - from);
+        let mut title = vec![0u8; 4096];
+        let mut pages = Vec::new();
+        let mut at = from;
+        while at < to {
+            let n = (4096 - at % 4096).min(to - at);
+            if read_into(at as *const u8, &mut title[..n]) {
+                // SAFETY: inside the copy's mapping; a look that may be torn.
+                let held = unsafe { std::slice::from_raw_parts(shadow.card_data().add(at - start), n) };
+                if held != &title[..n] {
+                    let dwords = held.chunks(4).zip(title[..n].chunks(4)).filter(|(a, b)| a != b).count();
+                    let first = held.iter().zip(&title[..n]).position(|(a, b)| a != b).unwrap_or(0);
+                    pages.push((at, first, dwords));
+                }
+            }
+            at += n;
+        }
+        tracing::info!(
+            "probe {number}: {start:#x}+{len:#x}{}{}{} refreshed {from:#x}..{to:#x}: {} pages differ{}: {}",
+            if shadow.carded() { " card" } else { " pc" },
+            if shadow.is_window() { " window" } else { " buffer" },
+            if shadow.written() { " written" } else { "" },
+            pages.len(),
+            if known { " and the journal says nothing is new" } else { "" },
+            pages.iter().take(40).map(|(at, first, dwords)| format!("{:#x}({dwords})", at + first)).collect::<Vec<_>>().join(" ")
+        );
     }
 }
 
@@ -6262,6 +6301,7 @@ impl Host {
         if late && crate::knobs::on() {
             IN_FRAME.fetch_add(1, Ordering::Relaxed);
             crate::knobs::count(6, 1);
+            crate::knobs::groups_end(IN_FRAME.load(Ordering::Relaxed) == 1);
             knob_wait(1, &[]);
         }
         // The round of the heaps' records asked for when the title submitted
@@ -8415,7 +8455,25 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        let grouped = crate::knobs::on() && crate::knobs::get(crate::knobs::K::WaitStage) == 14;
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            if grouped && crate::knobs::group(std::mem::discriminant(step), std::ptr::from_ref(self) as usize) {
+                let how = crate::knobs::get(crate::knobs::K::WaitFlush);
+                if how == 0 || how == 1 {
+                    batch.fill();
+                }
+                // Test aid: what the copies of this group's refreshes do not hold when the frames before have landed.
+                let probed = if crate::knobs::get(crate::knobs::K::Probe) != 0 { batch.refreshes.clone() } else { Vec::new() };
+                if how == 0 || how == 2 {
+                    batch.flush();
+                }
+                knob_wait(14, &[]);
+                if !probed.is_empty() {
+                    probe_copies(&probed);
+                }
+            } else if grouped && crate::knobs::get(crate::knobs::K::Probe) != 0 && crate::knobs::group_before() {
+                batch.flush();
+            }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -8478,6 +8536,9 @@ impl HostList {
                     }
                     if free {
                         knob_wait(13, &[]);
+                        if grouped {
+                            crate::knobs::groups_begin();
+                        }
                     }
                     (started, p.len)
                 }

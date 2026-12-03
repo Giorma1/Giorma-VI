@@ -49,11 +49,17 @@ pub(crate) enum K {
     Twice,
     /// As its value changes: that many submissions are written to the log, step by step.
     Dump,
+    /// With `wait_stage=14`: the wait is behind so many groups of steps (a run of one kind) after the frame's first free placed copy,
+    /// with what came before them done first (`wait_flush`: 0 all of it, 1 only the fills, 2 only the refreshes, 3 nothing).
+    WaitGroup,
+    WaitFlush,
+    /// With `wait_stage=14`: the copies the group before the wait refreshed are compared with title memory behind it.
+    Probe,
 }
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 23] = [
     "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn", "placed", "nofill",
-    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump",
+    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump", "wait_group", "wait_flush", "probe",
 ];
 static VALUES: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
@@ -180,4 +186,51 @@ fn watch(path: &std::path::Path) {
             );
         }
     }
+}
+
+/// Groups of steps behind the frame's first free placed copy (`wait_stage=14`): how many have begun (below 0: that copy has not come),
+/// what the last one was of, and whether the frame has had its copy.
+static GROUPS: AtomicI64 = AtomicI64::new(-1);
+static FIRST_HAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GROUP_OF: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// A submission begins, a frame's first if `frame`.
+pub(crate) fn groups_end(frame: bool) {
+    GROUPS.store(-1, Relaxed);
+    if frame {
+        FIRST_HAD.store(false, Relaxed);
+    }
+}
+
+/// The free placed copy is done.
+pub(crate) fn groups_begin() {
+    if !FIRST_HAD.swap(true, Relaxed) {
+        GROUPS.store(0, Relaxed);
+        *GROUP_OF.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// A step comes, of the kind `of` in the list `list`: whether it begins the group asked for.
+pub(crate) fn group<T: std::hash::Hash>(of: T, list: usize) -> bool {
+    if GROUPS.load(Relaxed) < 0 {
+        return false;
+    }
+    let mut hash = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&(of, list), &mut hash);
+    let of = std::hash::Hasher::finish(&hash);
+    let mut last = GROUP_OF.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == Some(of) {
+        return false;
+    }
+    *last = Some(of);
+    let n = GROUPS.fetch_add(1, Relaxed);
+    BEFORE.store(n + 1 == get(K::WaitGroup), Relaxed);
+    n == get(K::WaitGroup)
+}
+
+/// Whether the group that just began is the one before the one asked for (asked once).
+static BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn group_before() -> bool {
+    BEFORE.swap(false, Relaxed)
 }
