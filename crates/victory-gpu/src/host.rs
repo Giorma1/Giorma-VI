@@ -3906,6 +3906,101 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     blamed(why, us);
 }
 
+/// Shaders of the submission being prepared write the copy, or it is refreshed
+/// at once: what the card was to put into it (`crate::shadow::puts_in_turn`) is
+/// in it when this returns. What earlier submissions have for it the card puts in
+/// before they have finished; this one's the CPU puts in behind them.
+fn out_of_turn(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+    if shadow.turn_in_the_air(FINISHED.load(Ordering::Acquire)).is_none() {
+        return;
+    }
+    let before = STARTED.load(Ordering::Acquire) - 1;
+    crate::shadow::TURN_STATS[3].fetch_add(1, Ordering::Relaxed);
+    relay_wait(WHY_STALE, |_| FINISHED.load(Ordering::Acquire) >= before);
+    shadow.leave_turn();
+}
+
+/// Of the frame being submitted: how many submissions it has had, and the number of the present before it.
+static IN_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAME_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test aid ([`crate::knobs`]): if this is the place in a submission asked for, and the submission one of those asked for, it waits
+/// here until the frames before its own have landed. `spans`: what it refreshes, where that is known.
+fn knob_wait(stage: i64, spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
+    use crate::knobs::{K, get};
+    if !crate::knobs::on() {
+        return;
+    }
+    let finished = FINISHED.load(Ordering::Acquire);
+    if stage == 4 {
+        for (shadow, from, to) in spans {
+            if !shadow.carded() && shadow.read_in_the_air(finished) && !shadow.nothing_new(*from, *to - *from) {
+                let ordered = crate::shadow::ordered_since(*from, *to, finished);
+                crate::knobs::count(2, 1);
+                crate::knobs::count(3, (*to - *from) as u64);
+                if ordered {
+                    crate::knobs::count(4, 1);
+                    crate::knobs::count(5, (*to - *from) as u64);
+                }
+            }
+        }
+    }
+    // Title memory that flights' shaders write through one copy, asked for by the refresh of another.
+    let elsewhere = |spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]| -> (u64, u64) {
+        let air = line().written.clone();
+        let (mut n, mut bytes) = (0, 0);
+        for (shadow, from, to) in spans {
+            if !touches(&air, *from, *to) || shadow.in_place() {
+                continue;
+            }
+            // (The parts of the span that the copy itself has declared do not count.)
+            let first = air.partition_point(|r| r.1 <= *from);
+            let part: usize = air[first..]
+                .iter()
+                .take_while(|r| r.0 < *to)
+                .filter(|r| !shadow.writes_pending_in(r.0.max(*from), r.1.min(*to)))
+                .map(|r| r.1.min(*to) - r.0.max(*from))
+                .sum();
+            if part > 0 {
+                n += 1;
+                bytes += part as u64;
+            }
+        }
+        (n, bytes)
+    };
+    if stage == 4 {
+        let (n, bytes) = elsewhere(spans);
+        crate::knobs::count(8, n);
+        crate::knobs::count(9, bytes);
+    }
+    if get(K::WaitStage) != stage {
+        return;
+    }
+    let at = IN_FRAME.load(Ordering::Relaxed) as i64;
+    let until = FRAME_END.load(Ordering::Acquire);
+    if at < get(K::WaitFirst) || (get(K::WaitLast) > 0 && at > get(K::WaitLast)) || finished >= until {
+        return;
+    }
+    let when = get(K::WaitWhen);
+    if when >= 2 {
+        let (low, high) = ((get(K::WaitFromMb) as usize) << 20, (get(K::WaitToMb) as usize) << 20);
+        let due = when == 5 && elsewhere(spans).0 > 0 || when != 5 && spans.iter().any(|(shadow, from, to)| {
+            (high == 0 || *from < high && *to > low)
+                && !shadow.carded()
+                && shadow.read_in_the_air(finished)
+                && !shadow.nothing_new(*from, *to - *from)
+                && (when == 2 || crate::shadow::ordered_since(*from, *to, finished) == (when == 3))
+        });
+        if !due {
+            return;
+        }
+    }
+    let began = std::time::Instant::now();
+    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= until);
+    crate::knobs::count(0, 1);
+    crate::knobs::count(1, began.elapsed().as_micros() as u64);
+}
+
 /// What the thread that lands flights fetches card copies' pieces with
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
@@ -4208,7 +4303,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{alive as sends_alive, goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4800,11 +4895,16 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        // What the card puts into copies of one side.
+        let turns = crate::shadow::take_turns();
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && turns.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-        let work = work.as_mut()?;
+        let Some(work) = work.as_mut() else {
+            crate::shadow::put_turns_now(&turns);
+            return None;
+        };
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -4824,9 +4924,12 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, &turns) } else { None };
+        if own.is_none() {
+            crate::shadow::put_turns_now(&turns);
+        }
         taking.end();
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || !turns.is_empty() && own.is_some() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4931,7 +5034,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().chain(turns).map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
             looks,
@@ -5801,6 +5904,16 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
+        if crate::knobs::on() {
+            crate::knobs::count(7, 1);
+            let before = FRAME_END.swap(number, Ordering::AcqRel);
+            IN_FRAME.store(0, Ordering::Relaxed);
+            match crate::knobs::get(crate::knobs::K::PresentWait) {
+                1 => relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= before),
+                2 => relay_wait(WHY_SYNC, |line| line.line.is_empty() && !line.settling),
+                _ => {}
+            }
+        }
         number
     }
 
@@ -6027,6 +6140,11 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        if late && crate::knobs::on() {
+            IN_FRAME.fetch_add(1, Ordering::Relaxed);
+            crate::knobs::count(6, 1);
+            knob_wait(1, &[]);
+        }
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
@@ -6044,6 +6162,14 @@ impl Host {
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
+        // Steps the card took, and copies at their place that need flights' bytes all the same:
+        // only until those flights have landed (`VICTORY_PLACED_WAIT`).
+        if let Some(taken) = &own
+            && !taken.placed_wait().is_empty()
+        {
+            card_steps::wait_for_placed(taken.placed_wait());
+            waited_for_flights = true;
+        }
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
@@ -6061,6 +6187,9 @@ impl Host {
             }
         }
         ahead.part(13);
+        if late {
+            knob_wait(2, &[]);
+        }
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted. (Begun first:
         // again after a wait for flights, whose landings wrote title memory,
@@ -6144,6 +6273,9 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        if late {
+            knob_wait(3, &[]);
+        }
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -6181,12 +6313,18 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        if late {
+            knob_wait(4, &batch.spans);
+        }
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        if late {
+            knob_wait(5, &[]);
+        }
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -6202,6 +6340,9 @@ impl Host {
         batch.flush();
         crate::watch::ask_once_end();
         split.part(2);
+        if late {
+            knob_wait(6, &[]);
+        }
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -6228,6 +6369,7 @@ impl Host {
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
+            out_of_turn(shadow);
             shadow.writing(*at, *len);
         }
         let declared = std::mem::take(&mut batch.declared);
@@ -6245,6 +6387,9 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
+        if late {
+            knob_wait(7, &[]);
+        }
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
@@ -6255,6 +6400,9 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         split.part(15);
+        if late {
+            knob_wait(8, &[]);
+        }
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -8139,6 +8287,8 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written();
+                    knob_wait(9, &[]);
+                    crate::shadow::note_ordered(dst, len, STARTED.load(Ordering::Relaxed));
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8179,6 +8329,8 @@ impl HostList {
                     batch.fill();
                     if free {
                         batch.title_written();
+                        knob_wait(10, &[]);
+                        crate::shadow::note_ordered(p.dst, p.len, STARTED.load(Ordering::Relaxed));
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8200,6 +8352,7 @@ impl HostList {
                     let started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                        knob_wait(11, &[]);
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
                             crate::heap_marks::prep_wrote();
@@ -8226,6 +8379,7 @@ impl HostList {
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
                     batch.flush_one(shadow);
+                    out_of_turn(shadow);
                     batch.declare_write(shadow, *address, *len);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -8848,7 +9002,7 @@ impl Batch {
     /// Each is told that submission `number` reads it
     /// ([`crate::shadow::Shadow::read_by`]).
     fn copy_spans(&mut self, runs: &[&HostList], front_parts: Option<&[usize]>, number: u64) {
-        let own_sides = crate::shadow::own_sides();
+        let own_sides = crate::shadow::puts_in_turn() || crate::shadow::own_sides() != 0 || crate::knobs::on();
         self.spans.clear();
         self.spans_at.clear();
         self.front_ready = front_parts.is_some();
@@ -9008,11 +9162,24 @@ impl Batch {
     fn update(shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
         let started = std::time::Instant::now();
         // It may change under submissions in the air that read it.
-        if crate::shadow::own_sides() && !shadow.carded() && shadow.read_in_the_air(FINISHED.load(Ordering::Acquire)) {
-            shadow.split_sides();
+        let in_turn = send::turns(shadow) && shadow.begin_in_turn(STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
+        if !in_turn {
+            out_of_turn(shadow);
+            match crate::shadow::own_sides() {
+                0 => {}
+                own => {
+                    let finished = FINISHED.load(Ordering::Acquire);
+                    if !shadow.carded() && shadow.read_in_the_air(finished) && (own == 1 || crate::shadow::ordered_since(from, to, finished)) {
+                        shadow.split_sides();
+                    }
+                }
+            }
         }
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        if in_turn {
+            shadow.end_in_turn();
+        }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
