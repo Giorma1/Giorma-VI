@@ -3777,7 +3777,10 @@ impl Shadow {
         // (Begun for this submission it stays so for it: a list that writes the
         // copy may be recorded meanwhile, and is a later submission's.)
         let turned = self.turned.load(Ordering::Relaxed);
-        if turned != number && (self.written.load(Ordering::Relaxed) || !self.read_in_the_air(finished) && turned <= finished) {
+        // (Test: whatever is in the air may read it. A view in the title's bindless table is refreshed by one list a frame, and read by
+        // those of every later submission of the frame, which say nothing of it.)
+        let read = self.read_in_the_air(finished) || crate::knobs::on() && crate::knobs::get(crate::knobs::K::Turn) >= 2 && finished + 1 < number;
+        if turned != number && (self.written.load(Ordering::Relaxed) || !read && turned <= finished) {
             return false;
         }
         TURNS

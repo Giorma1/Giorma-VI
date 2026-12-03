@@ -3926,6 +3926,115 @@ fn out_of_turn(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
     shadow.leave_turn();
 }
 
+/// Test aid (`dump` of [`crate::knobs`]): the steps of a submission, in the log.
+fn dump_steps(runs: &[&HostList], parts: &[usize], air: &[(usize, usize)], number: u64, own: Option<&card_steps::Taken>) {
+    let name = |shadow: &crate::shadow::Shadow| {
+        let (start, len) = shadow.span();
+        format!(
+            "{start:#x}+{len:#x}{}{}{}",
+            if shadow.carded() { " card" } else { " pc" },
+            if shadow.is_window() { " window" } else { " buffer" },
+            if shadow.written() { " written" } else { "" }
+        )
+    };
+    tracing::info!(
+        "dump: submission {number} (finished {}, the frame's {}., the frame before ended with {}), {} lists, parts begin at {parts:?}, flights \
+         write {} ranges of {} KB",
+        FINISHED.load(Ordering::Relaxed),
+        IN_FRAME.load(Ordering::Relaxed),
+        FRAME_END.load(Ordering::Relaxed),
+        runs.len(),
+        air.len(),
+        air.iter().map(|r| r.1 - r.0).sum::<usize>() >> 10
+    );
+    for (n, list) in runs.iter().enumerate() {
+        // Runs of refreshes, fills, textures and declared writes in one line each.
+        let mut run = (0usize, 0usize, 0usize);
+        let names = ["", "refreshes", "fills", "textures", "declared writes", "steps of ours that write host memory"];
+        let say = |run: &mut (usize, usize, usize)| {
+            if run.0 != 0 {
+                tracing::info!("dump,   list {n}: {} {} ({} KB)", run.1, names[run.0], run.2 >> 10);
+            }
+            *run = (0, 0, 0);
+        };
+        let mine = list.deferred();
+        for (i, step) in mine.copies.iter().enumerate() {
+            let (kind, bytes) = match step {
+                Step::Refresh(_, _, len) => (1, *len),
+                Step::Fill(_, _, len, _) => (2, *len),
+                Step::Texture(staging) => (3, staging.memory().1),
+                Step::GpuWrite(shadow, at, len) if *len >= 1 << 20 => {
+                    say(&mut run);
+                    tracing::info!("dump,   list {n}, step {i}: shaders may write {at:#x}+{len:#x} of {}", name(shadow));
+                    continue;
+                }
+                Step::GpuWrite(_, _, len) => (4, *len),
+                Step::Host(..) | Step::Plane(..) => (5, 0),
+                Step::Run(_) => {
+                    say(&mut run);
+                    tracing::info!("dump,   list {n}, step {i}: code of ours");
+                    continue;
+                }
+                &Step::Copy(dst, src, len) => {
+                    say(&mut run);
+                    tracing::info!(
+                        "dump,   list {n}, step {i}: CPU copy {src:#x} -> {dst:#x}+{len:#x}{}; flights write its source: {}, its destination: {}; \
+                         host copies: {} -> {}",
+                        if own.is_some_and(|own| own.takes(list, i)) { " (done on the card)" } else { "" },
+                        touches(air, src, src + len),
+                        touches(air, dst, dst + len),
+                        crate::shadow::peek(src as u64, len as u64).map_or("none".into(), |s| name(&s)),
+                        crate::shadow::peek(dst as u64, len as u64).map_or("none".into(), |s| name(&s)),
+                    );
+                    continue;
+                }
+                Step::Placed(p) => {
+                    say(&mut run);
+                    let (src, dst) = (touches(air, p.src, p.src + p.len), touches(air, p.dst, p.dst + p.len));
+                    let (mut a, mut b) = (vec![0u8; p.len], vec![0u8; p.len]);
+                    copy_mapped(a.as_mut_ptr(), p.src as *const u8, p.len, false);
+                    copy_mapped(b.as_mut_ptr(), p.dst as *const u8, p.len, false);
+                    let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                    let reads = |s: &Step| match s {
+                        Step::Fill(_, src, len, _) if *src < p.dst + p.len && p.dst < *src + *len => Some("fill"),
+                        Step::Refresh(shadow, at, len) if *at < p.dst + p.len && p.dst < *at + *len => {
+                            Some(if std::sync::Arc::ptr_eq(shadow, &p.shadow) { "its copy" } else { "ANOTHER COPY" })
+                        }
+                        _ => None,
+                    };
+                    let mut behind = std::collections::BTreeMap::<&str, usize>::new();
+                    for kind in mine.copies.iter().skip(i + 1).filter_map(reads) {
+                        *behind.entry(kind).or_default() += 1;
+                    }
+                    for later in runs[n + 1..].iter().filter(|l| !std::ptr::eq(**l, *list)) {
+                        for kind in later.deferred().copies.iter().filter_map(reads) {
+                            *behind.entry(kind).or_default() += 1;
+                        }
+                    }
+                    tracing::info!(
+                        "dump,   list {n}, step {i}: copy at its place {:#x} -> {:#x}+{:#x}, {}; flights write its source: {src}, its destination: \
+                         {dst}; in title memory {differ} bytes differ; {} -> {}; read behind it by {behind:?}",
+                        p.src,
+                        p.dst,
+                        p.len,
+                        if p.by_upload() { "through upload memory" } else { "out of a host copy" },
+                        crate::shadow::peek(p.src as u64, p.len as u64).map_or("none".into(), |s| name(&s)),
+                        name(&p.shadow),
+                    );
+                    continue;
+                }
+            };
+            if run.0 != kind {
+                say(&mut run);
+                run.0 = kind;
+            }
+            run.1 += 1;
+            run.2 += bytes;
+        }
+        say(&mut run);
+    }
+}
+
 /// Of the frame being submitted: how many submissions it has had, and the number of the present before it.
 static IN_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FRAME_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6335,6 +6444,12 @@ impl Host {
         stage.next("submit: refreshes ahead of writes");
         if late {
             knob_wait(4, &batch.spans);
+            if crate::knobs::on() {
+                crate::knobs::dump_begin();
+                if crate::knobs::dumping() != 0 {
+                    dump_steps(runs, &parts, &air, this_submission, own.as_ref());
+                }
+            }
         }
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -6344,6 +6459,7 @@ impl Host {
         stage.next("submit: the lists' steps");
         if late {
             knob_wait(5, &[]);
+            crate::knobs::dump_at(2);
         }
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6357,7 +6473,9 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
+        crate::knobs::dump_at(3);
         batch.flush();
+        crate::knobs::dump_at(0);
         crate::watch::ask_once_end();
         split.part(2);
         if late {
@@ -8358,6 +8476,9 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    if free {
+                        knob_wait(13, &[]);
+                    }
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -9202,6 +9323,31 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         if in_turn {
             shadow.end_in_turn();
+        }
+        if crate::knobs::on() && copied > 0 {
+            let (now, finished) = (STARTED.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed));
+            if !in_turn && !shadow.carded() && finished + 1 < now {
+                crate::knobs::count(10, 1);
+                crate::knobs::count(11, copied as u64);
+                if shadow.written() {
+                    crate::knobs::count(12, 1);
+                    crate::knobs::count(13, copied as u64);
+                }
+            }
+            if crate::knobs::dumping() != 0 {
+                let (start, len) = shadow.span();
+                tracing::info!(
+                    "dump, {}: a refresh of {from:#x}+{:#x} brought {copied:#x} bytes to the copy of {start:#x}+{len:#x}{}{}{}{}{}{}",
+                    ["", "in front", "a step", "the last flush"][crate::knobs::dumping().clamp(0, 3) as usize],
+                    to - from,
+                    if shadow.carded() { " card" } else { " pc" },
+                    if shadow.is_window() { " window" } else { " buffer" },
+                    if shadow.written() { " written" } else { "" },
+                    if in_turn { " in turn" } else { "" },
+                    if shadow.read_in_the_air(finished) { " read in the air" } else { "" },
+                    if crate::shadow::ordered_since(from, to, now - 1) { " (a copy of the title's wrote into it)" } else { "" },
+                );
+            }
         }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]

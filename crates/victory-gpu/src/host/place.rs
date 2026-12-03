@@ -62,6 +62,11 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Test aid: whether it goes through upload memory.
+    pub(super) fn by_upload(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         waits_for(self.dst, self.src, self.len, self.from.is_some(), written)

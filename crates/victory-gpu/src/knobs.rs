@@ -31,7 +31,7 @@ pub(crate) enum K {
     PresentWait,
     /// `VICTORY_PICKED_WRITES`.
     Picked,
-    /// `VICTORY_PUTS_IN_TURN`.
+    /// `VICTORY_PUTS_IN_TURN`; 2: whatever is in the air counts as reading every copy.
     Turn,
     /// `VICTORY_PLACED_WAIT`: 0 off, 1 narrow, 2 refuse.
     Placed,
@@ -47,11 +47,13 @@ pub(crate) enum K {
     SplitValue,
     /// With `wait_stage=12`: the second go is all of them once more.
     Twice,
+    /// As its value changes: that many submissions are written to the log, step by step.
+    Dump,
 }
 
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 20] = [
     "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn", "placed", "nofill",
-    "delay_us", "split_mask", "split_bit", "split_value", "twice",
+    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump",
 ];
 static VALUES: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
@@ -98,10 +100,32 @@ pub(crate) fn on() -> bool {
 
 /// What is counted between two lines of the log: waits made for a knob, their microseconds, refreshes of copies of one side that
 /// flights read and that had news, of those with news from the title's buffer copies, bytes of either, submissions.
-pub(crate) static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 pub(crate) fn count(i: usize, by: u64) {
     COUNTS[i].fetch_add(by, Relaxed);
+}
+
+/// Submissions still to be written to the log (`dump`), and whether the one being prepared is, and what it is at.
+static DUMPS: AtomicI64 = AtomicI64::new(0);
+static DUMPING: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn dump_begin() {
+    let left = DUMPS.load(Relaxed);
+    if left > 0 {
+        DUMPS.store(left - 1, Relaxed);
+        DUMPING.store(1, Relaxed);
+    }
+}
+
+pub(crate) fn dump_at(place: i64) {
+    if DUMPING.load(Relaxed) != 0 {
+        DUMPING.store(place, Relaxed);
+    }
+}
+
+pub(crate) fn dumping() -> i64 {
+    DUMPING.load(Relaxed)
 }
 
 fn watch(path: &std::path::Path) {
@@ -120,6 +144,10 @@ fn watch(path: &std::path::Path) {
                     new[i] = value;
                 }
             }
+            let dump = new[K::Dump as usize];
+            if dump != get(K::Dump) && dump > 0 {
+                DUMPS.store(dump, Relaxed);
+            }
             for (v, n) in VALUES.iter().zip(new) {
                 v.store(n, Relaxed);
             }
@@ -132,7 +160,9 @@ fn watch(path: &std::path::Path) {
             let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
             tracing::info!(
                 "knobs, in ten seconds: {} waits ({} ms); {} refreshes of copies of one side with news under flights that read them \
-                 ({} KB), {} of them with news from the title's buffer copies ({} KB); {} submissions; {} frames; {} refreshes of memory                  that flights write through another copy ({} KB)",
+                 ({} KB), {} of them with news from the title's buffer copies ({} KB); {} submissions; {} frames; {} refreshes of memory \
+                 that flights write through another copy ({} KB); changed by the CPU in copies of one side with anything in the air: {} \
+                 refreshes ({} KB), {} of them of copies shaders wrote ({} KB)",
                 c[0],
                 c[1] / 1000,
                 c[2],
@@ -142,7 +172,11 @@ fn watch(path: &std::path::Path) {
                 c[6],
                 c[7],
                 c[8],
-                c[9] >> 10
+                c[9] >> 10,
+                c[10],
+                c[11] >> 10,
+                c[12],
+                c[13] >> 10
             );
         }
     }
