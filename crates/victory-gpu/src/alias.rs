@@ -254,22 +254,23 @@ pub(crate) fn dump(number: u64, in_frame: u64, declared: &[Declared]) {
     }
 }
 
-/// With the knobs' line.
-pub(crate) fn line() {
+/// For the frame-rate line.
+pub(crate) fn log(frames: f64) {
     let s = STATS.each_ref().map(|s| s.swap(0, Relaxed));
-    if s[1] > 0 {
-        tracing::info!(
-            "alias, in ten seconds: {} pairs of copies of the same bytes in what shaders write, found in {} ms; put into the other copy {} MB; \
-             {} times a later submission asked for such bytes with the writer in the air ({} MB); {} pairs with a copy in the PC's memory \
-             ({} KB), {} whose other copy the same submission writes",
-            s[1],
-            s[0] / 1000,
-            s[2] >> 20,
-            s[3],
-            s[4] >> 20,
-            s[5],
-            s[6] >> 10,
-            s[7]
-        );
+    if s[1] == 0 {
+        return;
     }
+    let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "memory the title shows twice, per frame (VICTORY_ALIAS={}): {:.1} ranges that shaders may write are in another copy as well,          found in {:.2} ms; {:.1} MB put into the other copy on the card; left as they were: {:.1} with a copy in the PC's memory ({:.1} KB),          {:.1} whose other copy the same submission writes; {:.1} times a later submission asked for such bytes with the writer in the air          ({:.1} MB)",
+        u8::from(on()),
+        per(s[1]),
+        per(s[0]) / 1000.0,
+        per(s[2]) / (1 << 20) as f64,
+        per(s[5]),
+        per(s[6]) / 1024.0,
+        per(s[7]),
+        per(s[3]),
+        per(s[4]) / (1 << 20) as f64,
+    );
 }

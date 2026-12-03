@@ -5658,15 +5658,25 @@ impl Shadow {
         let Some(card) = self.card.get() else {
             return 0;
         };
-        let mut mask = 0u64;
         let base_addr = self.start as usize;
+        let mut masks: Vec<(&Shadow, u64)> = vec![(self, 0)];
         for &(lo, hi, _) in pieces {
             if lo < hi && hi <= self.len as usize {
-                mask |= Self::merge_mask(base_addr + lo, base_addr + hi);
+                masks[0].1 |= Self::merge_mask(base_addr + lo, base_addr + hi);
+                for (_, to, there, len) in also.iter().filter_map(|m| m.part(base_addr + lo, base_addr + hi)) {
+                    let mask = Self::merge_mask(there, there + len);
+                    match masks.iter_mut().find(|(s, _)| std::ptr::eq(*s, to)) {
+                        Some((_, all)) => *all |= mask,
+                        None => masks.push((to, mask)),
+                    }
+                }
             }
         }
+        // Each copy's once, and in one order on every thread: a lock that
+        // somebody waits for to write is not given to readers any more.
+        masks.sort_unstable_by_key(|(s, _)| std::ptr::from_ref(*s) as usize);
         let waiting = std::time::Instant::now();
-        let _merging = self.merge_read(mask);
+        let _merging: Vec<_> = masks.iter().map(|(s, mask)| s.merge_read(*mask)).collect();
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
@@ -5685,7 +5695,6 @@ impl Shadow {
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             let (title, end) = (self.start as usize + lo, self.start as usize + hi);
             let also = || also.iter().filter_map(|m| m.part(title, end));
-            let _theirs: Vec<_> = also().map(|(_, to, there, len)| to.merge_read(Self::merge_mask(there, there + len))).collect();
             for (here, to, there, len) in also() {
                 for &(a, b) in &parts {
                     let (a, b) = ((title + a).max(here), (title + b).min(here + len));

@@ -172,7 +172,6 @@ fn watch(path: &std::path::Path) {
         if said.elapsed().as_secs() >= 10 {
             said = std::time::Instant::now();
             crate::ledger::line();
-            crate::alias::line();
             let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
             tracing::info!(
                 "knobs, in ten seconds: {} waits ({} ms); {} refreshes of copies of one side with news under flights that read them \
