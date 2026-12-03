@@ -48,6 +48,8 @@ mod heap_marks;
 mod memline;
 #[cfg(windows)]
 mod knobs;
+/// Test aid: where a frame sees another frame's bytes.
+mod ledger;
 #[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard, mouse or pad

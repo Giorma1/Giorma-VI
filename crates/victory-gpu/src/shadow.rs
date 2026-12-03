@@ -4741,6 +4741,10 @@ impl Shadow {
                 return Ok(Some(runs));
             }
             let runs = changed_runs(title, held);
+            if crate::ledger::on() && !runs.is_empty() {
+                let (now, finished) = (PREPARED.load(Ordering::Relaxed), crate::host::finished_number());
+                crate::ledger::changed(self, lo, held, title, now, finished, "under writes");
+            }
             for &(r, m) in &runs {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
@@ -5177,6 +5181,14 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.cpu().add(from - start) };
+        if crate::ledger::on() && self.card.get().is_none() && from < to {
+            let mut title = vec![0u8; to - from];
+            crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+            // SAFETY: as above.
+            let held = unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) };
+            let why = if self.written.load(Ordering::Relaxed) { "refresh, written" } else { "refresh" };
+            crate::ledger::changed(self, from, held, &title, PREPARED.load(Ordering::Relaxed), crate::host::finished_number(), why);
+        }
         if self.card.get().is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
@@ -5238,6 +5250,11 @@ impl Shadow {
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+    }
+
+    /// Whether it is a window of title memory outside buffers.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
     }
 
     /// Whether shaders were ever declared to write it.

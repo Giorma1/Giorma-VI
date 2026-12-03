@@ -3205,6 +3205,11 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
     *ranges = out;
 }
 
+/// The newest submission of which all before it have landed too.
+pub(crate) fn finished_number() -> u64 {
+    FINISHED.load(Ordering::Acquire)
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -3253,7 +3258,8 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"))
+        && !(crate::knobs::on() && crate::knobs::get(crate::knobs::K::NoFill) != 0);
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
 }
 
@@ -5504,6 +5510,7 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
+                crate::ledger::landing(flights[0].number, flights[flights.len() - 1].number);
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
@@ -6280,6 +6287,16 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs, refresh_front().then_some(&parts), this_submission);
+            if late && crate::ledger::on() {
+                let mut asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+                for list in runs {
+                    asked.extend(list.deferred().copies.iter().filter_map(|step| match step {
+                        Step::Refresh(shadow, at, len) => Some((shadow.clone(), *at, *len)),
+                        _ => None,
+                    }));
+                }
+                crate::ledger::prepared(this_submission, asked.iter().map(|(shadow, at, len)| (shadow, *at, *len)));
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.1 < s.2 && s.0.asked_ahead()).map(|s| (s.1, s.2)));

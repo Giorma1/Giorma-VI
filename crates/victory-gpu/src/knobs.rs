@@ -33,10 +33,14 @@ pub(crate) enum K {
     Picked,
     /// `VICTORY_PUTS_IN_TURN`.
     Turn,
+    /// `VICTORY_PLACED_WAIT`: 0 off, 1 narrow, 2 refuse.
+    Placed,
+    /// 1: as with `VICTORY_FILL_TITLE=0`.
+    NoFill,
 }
 
-const NAMES: [&str; 12] = [
-    "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn",
+const NAMES: [&str; 14] = [
+    "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn", "placed", "nofill",
 ];
 static VALUES: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
@@ -89,6 +93,7 @@ fn watch(path: &std::path::Path) {
         }
         if said.elapsed().as_secs() >= 10 {
             said = std::time::Instant::now();
+            crate::ledger::line();
             let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
             tracing::info!(
                 "knobs, in ten seconds: {} waits ({} ms); {} refreshes of copies of one side with news under flights that read them \
