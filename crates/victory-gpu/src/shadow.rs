@@ -6109,6 +6109,44 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+/// The longest title buffer that ever had a copy.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Every copy there is of any of title memory `[from, to)`, whatever it is of.
+pub(crate) fn holding(from: usize, to: usize) -> Vec<Arc<Shadow>> {
+    let (from, to) = (from as u64, to as u64);
+    let mut out: Vec<Arc<Shadow>> = Vec::new();
+    let below = LONGEST.load(Ordering::Relaxed);
+    out.extend(
+        buffers_read()
+            .range((from.saturating_sub(below), 0)..(to, 0))
+            .filter(|(_, e)| e.end > from)
+            .filter_map(|(_, e)| e.shadow.clone()),
+    );
+    out.extend(
+        LOOSE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .range((from.saturating_sub(2 * WINDOW + reach()), 0)..(to, 0))
+            .filter(|(key, _)| key.0 + key.1 > from)
+            .map(|(_, shadow)| shadow.clone()),
+    );
+    // (At most 64 MB long, few.)
+    out.extend(
+        EXACT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .range((from.saturating_sub(64 << 20), 0)..(to, 0))
+            .filter(|(key, _)| key.0 + key.1 > from)
+            .map(|(_, (shadow, _))| shadow.clone()),
+    );
+    // (Two buffers may share one copy.)
+    out.sort_unstable_by_key(|s| Arc::as_ptr(s) as usize);
+    out.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    out
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -6147,6 +6185,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
+        LONGEST.fetch_max(len, Ordering::Relaxed);
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);

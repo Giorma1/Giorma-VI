@@ -6493,6 +6493,16 @@ impl Host {
         stage.next("submit: refreshes ahead of writes");
         if late {
             knob_wait(4, &batch.spans);
+            if crate::knobs::on() && crate::knobs::get(crate::knobs::K::Alias) != 0 {
+                let how = crate::knobs::get(crate::knobs::K::Alias);
+                let until = crate::alias::awaited(&batch.spans, FINISHED.load(Ordering::Acquire), how <= 2);
+                if how >= 2 && until > FINISHED.load(Ordering::Acquire) {
+                    let began = std::time::Instant::now();
+                    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= until);
+                    crate::knobs::count(0, 1);
+                    crate::knobs::count(1, began.elapsed().as_micros() as u64);
+                }
+            }
             crate::knobs::who(12, 0, this_submission as usize);
             if crate::knobs::on() {
                 crate::knobs::dump_begin();
@@ -6524,6 +6534,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         crate::knobs::dump_at(3);
+        let dumped = crate::knobs::dumping() != 0;
         batch.flush();
         crate::knobs::dump_at(0);
         crate::watch::ask_once_end();
@@ -6562,6 +6573,13 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = std::mem::take(&mut batch.declared);
+        if late && crate::knobs::on() && crate::knobs::get(crate::knobs::K::Alias) != 0 {
+            let all = crate::picked::with(declared.clone(), &picked.written);
+            crate::alias::sent(this_submission, FINISHED.load(Ordering::Acquire), &all);
+            if dumped {
+                crate::alias::dump(this_submission, IN_FRAME.load(Ordering::Relaxed), &all);
+            }
+        }
         let card = self.card_before(&declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);

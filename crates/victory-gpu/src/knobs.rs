@@ -60,11 +60,14 @@ pub(crate) enum K {
     Who,
     /// The big copies that the frame's first submission refreshes are refreshed in front of its submissions 2 to this one too.
     Again,
+    /// What shaders write through one copy and other copies hold too (`crate::alias`): 1 counted, 2 a submission that asks for such
+    /// bytes at another address waits for the writer, 3 at the same address too.
+    Alias,
 }
 
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 26] = [
     "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn", "placed", "nofill",
-    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump", "wait_group", "wait_flush", "probe", "who", "again",
+    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump", "wait_group", "wait_flush", "probe", "who", "again", "alias",
 ];
 static VALUES: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
@@ -168,6 +171,7 @@ fn watch(path: &std::path::Path) {
         if said.elapsed().as_secs() >= 10 {
             said = std::time::Instant::now();
             crate::ledger::line();
+            crate::alias::line();
             let c = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
             tracing::info!(
                 "knobs, in ten seconds: {} waits ({} ms); {} refreshes of copies of one side with news under flights that read them \
