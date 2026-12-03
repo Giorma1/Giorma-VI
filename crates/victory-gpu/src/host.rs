@@ -5630,7 +5630,15 @@ impl Host {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
-            let mirrors = crate::alias::mirrors(plans.iter().flat_map(|p| &p.0.echoed));
+            // (Also of the flights behind these: what they put into another
+            // copy may not have been one's when these were sent.)
+            let behind: Vec<crate::alias::Pair> = line()
+                .line
+                .iter()
+                .filter_map(|l| if let Late::Run(flight) = l { flight.card.as_ref() } else { None })
+                .flat_map(|card| card.echoed.iter().cloned())
+                .collect();
+            let mirrors = crate::alias::mirrors(plans.iter().flat_map(|p| &p.0.echoed).chain(&behind));
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
@@ -6645,6 +6653,7 @@ impl Host {
         } else {
             Vec::new()
         };
+        crate::alias::alike(&echoed, crate::shadow::prepared_after());
         let card = self.card_before(&declared, &picked, flown, echoed);
         let echoed = card.as_ref().map_or_else(Vec::new, |card| crate::alias::declare(&card.echoed));
         if let Some(probe) = probe {
@@ -12523,6 +12532,260 @@ mod refresh_tests {
                     assert_eq!(first(&side, there), None, "round {round}: a card copy's card side (class {})", c.class);
                 }
                 assert_eq!(first(bytes(plain.3, plain.2), bytes(plain.1, plain.2)), None, "round {round}: the other copy");
+            }
+            drop(fly);
+        });
+    }
+
+    /// Title memory shown at two addresses.
+    fn shown_twice(len: usize) -> [usize; 2] {
+        // SAFETY: a section of our own, and views of it.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            crate::title_memory_section(section as usize, len as u64, true);
+            [0, 1].map(|_| {
+                let at = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+                assert_ne!(at, 0);
+                crate::title_memory_remapped(at, len);
+                crate::title_memory_view(at, len, section as usize, 0);
+                at
+            })
+        }
+    }
+
+    /// What shaders write through a copy is in the copies of the same pages
+    /// at another address as well, on the card, as soon as their lists have
+    /// run ([`crate::alias`]): with the title writing the pages through both
+    /// addresses, submissions prepared with flights in the air, and flights
+    /// landed meanwhile. No older value is ever put over it, there or in the
+    /// copy they wrote through; and when all stands still every copy holds
+    /// title memory, on both sides.
+    ///
+    /// (It fails in the first rounds if what lands goes into the CPU's side of
+    /// the copy it is landed through alone.)
+    #[test]
+    fn what_shaders_write_is_at_the_other_address_too() {
+        use crate::alias::Pair;
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        assert!(crate::safecopy::on());
+        const LEN: usize = 24 * PAGE;
+        let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+        let [pool, shown] = shown_twice(LEN);
+        let dword = |at: usize| unsafe { &*(at as *const AtomicU32) };
+        // Two meshes in the pool, and all of the pool at the other address.
+        let copies = [
+            Carded::new(pool + 2 * PAGE + 4096, 5 * PAGE, 3),
+            Carded::new(pool + 9 * PAGE, 11 * PAGE + 12, 3),
+            Carded::new(shown, LEN, 5),
+        ];
+        let offset = |c: &Carded, at: usize| (c.start + at).checked_sub(shown).filter(|&o| o < LEN).unwrap_or(c.start.wrapping_sub(pool) + at);
+        struct Flight {
+            which: usize,
+            ranges: Vec<(usize, usize)>,
+            others: Vec<(Arc<Shadow>, Vec<(usize, usize)>)>,
+            value: u32,
+            number: usize,
+            /// What a fetch right behind it brought, and the last send ahead of that.
+            fetched: Option<(u64, Vec<u8>)>,
+        }
+        let stop = AtomicBool::new(false);
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        // Held shared by who writes title memory, alone while it is looked at.
+        let still = std::sync::RwLock::new(());
+        let (air, sent) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // The flights in the air: what the card put where.
+        let line: std::sync::Mutex<VecDeque<Vec<Pair>>> = std::sync::Mutex::default();
+        let (fly, flights) = std::sync::mpsc::channel::<Flight>();
+        std::thread::scope(|s| {
+            for t in 0..2usize {
+                let (stop, still) = (&stop, &still);
+                s.spawn(move || {
+                    let mut random = Random(0x3333_1234_0000_0001 + t as u64 * 0x1111);
+                    let mut value = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        {
+                            let _moving = still.read().unwrap();
+                            for _ in 0..3 {
+                                value += 1;
+                                let at = random.below(LEN / 32) * 32 + 4 * (1 + t);
+                                dword([pool, shown][t] + at).store(value, Ordering::Relaxed);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(20));
+                    }
+                });
+            }
+            // Lands flights, in order.
+            {
+                let (copies, stop, line, air, sent) = (&copies, &stop, &line, &air, &sent);
+                s.spawn(move || {
+                    let _stop = Stop(stop);
+                    // Per copy, the flight the last fetch may have come behind: the next one is no earlier.
+                    let mut behind = [0; 3];
+                    while let Ok(flight) = flights.recv() {
+                        let c = &copies[flight.which];
+                        let early = flight.fetched.filter(|_| behind[flight.which] <= flight.number);
+                        behind[flight.which] = behind[flight.which].max(flight.number);
+                        let (after, now) = early.unwrap_or_else(|| {
+                            let card = c.card.lock().unwrap();
+                            behind[flight.which] = sent.load(Ordering::Acquire);
+                            (card.0, card.2.clone())
+                        });
+                        let mut pieces = Vec::new();
+                        for &(from, to) in &flight.ranges {
+                            let mut at = from;
+                            while at < to {
+                                let next = ((c.start + at) / PAGE * PAGE + PAGE - c.start).min(to);
+                                pieces.push((at, next, now.as_ptr() as usize + at));
+                                at = next;
+                            }
+                        }
+                        let parts: Vec<_> = pieces.chunks(3).collect();
+                        // This flight's, and those of the flights behind it.
+                        let pairs: Vec<Pair> = line.lock().unwrap().iter().flatten().cloned().collect();
+                        let mirrors = crate::alias::mirrors(pairs.iter());
+                        let also = mirrors.get(&(Arc::as_ptr(&c.shadow) as usize)).map_or(&[][..], |m| m);
+                        crate::land::each(parts.len(), &|i| {
+                            let mut notes = crate::land::Notes::default();
+                            // SAFETY: the bytes of `now`; each piece once.
+                            unsafe { c.shadow.land_card(parts[i], after, also, &mut notes) };
+                            notes.flush();
+                        });
+                        for &(from, to) in &flight.ranges {
+                            for at in (from..to).filter(|at| (c.start + at) % 32 == 4 * c.class) {
+                                // (The fetch may have brought more.)
+                                assert!(dword(c.start + at).load(Ordering::Relaxed) >= flight.value, "not landed");
+                            }
+                        }
+                        let done: Vec<_> = flight.ranges.iter().map(|&(a, b)| (c.start + a, c.start + b)).collect();
+                        c.shadow.copy_back_done(&done);
+                        for (shadow, ranges) in &flight.others {
+                            shadow.copy_back_done(ranges);
+                        }
+                        c.card.lock().unwrap().1 = after;
+                        line.lock().unwrap().pop_front();
+                        air.fetch_sub(1, Ordering::Release);
+                    }
+                });
+            }
+            let _stop = Stop(&stop);
+            let mut random = Random(0xABCD_EF01_2345_6789);
+            // The last value shaders wrote, by the offset in the memory shown.
+            let mut newest: HashMap<usize, u32> = HashMap::new();
+            let prepare = |round: usize, random: &mut Random, quiet: bool| {
+                for c in &copies {
+                    if c.shadow.writes_pending() {
+                        let mut runs = 1 << 30;
+                        assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs), "round {round}");
+                    }
+                }
+                let mut ranges = Vec::new();
+                for c in &copies {
+                    // All of it, or a part, or nothing.
+                    let (from, n) = match random.below(4) {
+                        _ if quiet => (0, c.len),
+                        0 => (0, c.len),
+                        1 => (c.len / 3 / 4 * 4, c.len / 2 / 4 * 4),
+                        2 => continue,
+                        _ => {
+                            let from = random.below(c.len / 4) * 4;
+                            (from, (4 + random.below((c.len - from) / 4) * 4).min(c.len - from))
+                        }
+                    };
+                    ranges.push((c.shadow.clone(), c.start + from, n));
+                }
+                if !ranges.is_empty() {
+                    submission(&ranges, 1 + random.below(3));
+                }
+            };
+            let mut value = 1u32;
+            for round in 0..rounds {
+                while air.load(Ordering::Acquire) >= 4 {
+                    assert!(!stop.load(Ordering::Relaxed), "the landing thread failed");
+                    std::thread::yield_now();
+                }
+                let since = crate::watch::last_asking();
+                // The copy whose shaders write, and where.
+                let which = random.below(3);
+                let c = &copies[which];
+                value += 1;
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                let first = random.below(c.len / 8) * 4;
+                for k in 0..2 {
+                    let from = first + k * c.len / 8 * 4;
+                    let to = (from + 4 * (1 + random.below(c.len / 16))).min(c.len);
+                    if from < to {
+                        ranges.push((from, to));
+                    }
+                }
+                prepare(round, &mut random, false);
+                // (Of what is given to shaders the title's bytes are in.)
+                submission(&ranges.iter().map(|&(a, b)| (c.shadow.clone(), c.start + a, b - a)).collect::<Vec<_>>(), 1);
+                let declared = [(c.shadow.clone(), ranges.iter().map(|&(a, b)| (c.start + a, c.start + b)).collect::<Vec<_>>())];
+                for &(from, to) in &declared[0].1 {
+                    c.shadow.writing(from, to - from);
+                }
+                let pairs = crate::alias::pairs_in(&declared, false, |from, to| {
+                    copies.iter().filter(|o| o.start < to && from < o.start + o.len).map(|o| o.shadow.clone()).collect()
+                });
+                crate::alias::alike(&pairs, since);
+                copies.iter().for_each(Carded::send);
+                // What shaders wrote last is on the card in every copy.
+                for c in &copies {
+                    let card = c.card.lock().unwrap();
+                    for at in (0..c.len - 3).step_by(4) {
+                        let Some(&newest) = newest.get(&offset(c, at)) else { continue };
+                        let there = u32::from_le_bytes(card.2[at..at + 4].try_into().unwrap());
+                        assert_eq!(there, newest, "round {round}: an older value at {at:#x} of the copy with class {}", c.class);
+                    }
+                }
+                // The lists run.
+                let number = 1 + sent.fetch_add(1, Ordering::AcqRel);
+                let fetched = {
+                    let mut card = c.card.lock().unwrap();
+                    for &(from, to) in &ranges {
+                        for at in (from..to).filter(|at| (c.start + at) % 32 == 4 * c.class) {
+                            card.2[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                            newest.insert(offset(c, at), value);
+                        }
+                    }
+                    (random.below(2) == 0).then(|| (card.0, card.2.clone()))
+                };
+                for p in &pairs {
+                    let to = copies.iter().find(|o| Arc::ptr_eq(&o.shadow, &p.to)).unwrap();
+                    let (from, at) = (p.here - c.start, p.there - to.start);
+                    let bytes = c.card.lock().unwrap().2[from..from + p.len].to_vec();
+                    to.card.lock().unwrap().2[at..at + p.len].copy_from_slice(&bytes);
+                }
+                let others = crate::alias::declare(&pairs);
+                line.lock().unwrap().push_back(pairs);
+                air.fetch_add(1, Ordering::Relaxed);
+                fly.send(Flight { which, ranges, others, value, number, fetched }).unwrap();
+                if round % 20 != 19 {
+                    continue;
+                }
+                // Still: no flight in the air, no title write.
+                let _still = still.write().unwrap();
+                while air.load(Ordering::Acquire) > 0 {
+                    assert!(!stop.load(Ordering::Relaxed), "the landing thread failed");
+                    std::thread::yield_now();
+                }
+                prepare(round, &mut random, true);
+                copies.iter().for_each(Carded::send);
+                // SAFETY: the test's own memory, written by nobody now.
+                let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+                let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(x, y)| x != y);
+                for (n, c) in copies.iter().enumerate() {
+                    let there = bytes(c.start, c.len);
+                    assert_eq!(first(bytes(c.data, c.len), there), None, "round {round}: copy {n}, the CPU's side");
+                    assert_eq!(first(&c.card.lock().unwrap().2, there), None, "round {round}: copy {n}, the card's side");
+                }
             }
             drop(fly);
         });

@@ -673,6 +673,18 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// The number of the last asking so far.
+pub(crate) fn last_asking() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the journal holds of `[start, end)`: the pages noted written since
+/// tracking began, in order, with the asking each was last found written by.
+/// Nothing is asked.
+pub(crate) fn noted(start: usize, end: usize) -> Vec<(usize, u64)> {
+    journal().written.range(start / PAGE..end.div_ceil(PAGE)).map(|(&p, &w)| (p, w)).collect()
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the

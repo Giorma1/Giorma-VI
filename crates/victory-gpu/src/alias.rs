@@ -85,6 +85,11 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 
 /// The [`Pair`]s of `declared`; with `same` also the copies that hold the same addresses.
 pub(crate) fn pairs(declared: &[Declared], same: bool) -> Vec<Pair> {
+    pairs_in(declared, same, crate::shadow::holding)
+}
+
+/// [`pairs`] with the copies `holding` gives of a range of title addresses: all there are.
+pub(crate) fn pairs_in(declared: &[Declared], same: bool, holding: impl Fn(usize, usize) -> Vec<Arc<Shadow>>) -> Vec<Pair> {
     let mut out: Vec<Pair> = Vec::new();
     for (shadow, ranges) in declared {
         let (start, len) = shadow.span();
@@ -95,7 +100,7 @@ pub(crate) fn pairs(declared: &[Declared], same: bool) -> Vec<Pair> {
             }
             let here = same.then_some((a, a, b - a));
             for (at, there, n) in here.into_iter().chain(shown(a, b)) {
-                for other in crate::shadow::holding(there, there + n) {
+                for other in holding(there, there + n) {
                     if Arc::ptr_eq(&other, shadow) || other.in_place() {
                         continue;
                     }
@@ -135,6 +140,20 @@ pub(crate) fn echoes(declared: &[Declared]) -> Vec<Pair> {
     STATS[2].fetch_add(out.iter().map(|p| p.len as u64).sum(), Relaxed);
     STATS[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     out
+}
+
+/// Behind the submission being prepared the card puts the one copy's bytes of `pairs` into the other: where the CPU's sides of the two may
+/// not be alike they are made so ([`Shadow::echoed`]). `since`: the last asking about title memory before the submission's preparing began.
+pub(crate) fn alike(pairs: &[Pair], since: u64) {
+    let began = std::time::Instant::now();
+    for p in pairs {
+        for (a, b) in p.to.unsure(p.there, p.there + p.len, since) {
+            let changed = p.from.echoed(p.here + (a - p.there), &p.to, a, b - a);
+            STATS[8].fetch_add((b - a) as u64, Relaxed);
+            STATS[9].fetch_add(changed as u64, Relaxed);
+        }
+    }
+    STATS[10].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
 /// The submission being prepared writes the other copies of `pairs` too: refreshes leave those ranges alone until it has landed.
@@ -197,8 +216,8 @@ pub(crate) fn mirrors<'a>(pairs: impl Iterator<Item = &'a Pair>) -> std::collect
 static AIR: Mutex<Vec<(u64, Pair)>> = Mutex::new(Vec::new());
 /// Since the last line: microseconds spent finding pairs, pairs, the bytes of those put into the other copy, refreshes that would have
 /// to wait for a flight, their bytes; pairs of which a copy is not in the card's memory, their bytes; pairs whose other copy the same
-/// submission writes itself.
-static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// submission writes itself; bytes of the CPU's sides looked at ([`alike`]), those that were others, microseconds.
+static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Submission `number` goes to the card.
 pub(crate) fn sent(number: u64, finished: u64, declared: &[Declared]) {
@@ -262,11 +281,17 @@ pub(crate) fn log(frames: f64) {
     }
     let per = |n: u64| n as f64 / frames;
     tracing::info!(
-        "memory the title shows twice, per frame (VICTORY_ALIAS={}): {:.1} ranges that shaders may write are in another copy as well,          found in {:.2} ms; {:.1} MB put into the other copy on the card; left as they were: {:.1} with a copy in the PC's memory ({:.1} KB),          {:.1} whose other copy the same submission writes; {:.1} times a later submission asked for such bytes with the writer in the air          ({:.1} MB)",
+        "memory the title shows twice, per frame (VICTORY_ALIAS={}): {:.1} ranges that shaders may write are in another copy as well, \
+         found in {:.2} ms; {:.1} MB put into the other copy on the card, {:.1} KB looked at in {:.2} ms, {:.1} KB of them others; \
+         left as they were: {:.1} with a copy in the PC's memory ({:.1} KB), {:.1} whose other copy the same submission writes; \
+         {:.1} times a later submission asked for such bytes with the writer in the air ({:.1} MB)",
         u8::from(on()),
         per(s[1]),
         per(s[0]) / 1000.0,
         per(s[2]) / (1 << 20) as f64,
+        per(s[8]) / 1024.0,
+        per(s[10]) / 1000.0,
+        per(s[9]) / 1024.0,
         per(s[5]),
         per(s[6]) / 1024.0,
         per(s[7]),

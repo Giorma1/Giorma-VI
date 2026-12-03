@@ -1021,11 +1021,18 @@ pub(crate) fn relay() -> bool {
 /// The submission being prepared (its number among those started): what
 /// [`Shadow::writing`] counts a declared range for ([`Flights`]).
 static PREPARED: AtomicU64 = AtomicU64::new(0);
+/// The last asking about title memory before that began.
+static PREPARED_AFTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn prepared_after() -> u64 {
+    PREPARED_AFTER.load(Ordering::Relaxed)
+}
 
 /// A submission's preparing begins (`crate::host`, under the submission
 /// lock).
 pub(crate) fn preparing(number: u64) {
     PREPARED.store(number, Ordering::Relaxed);
+    PREPARED_AFTER.store(crate::watch::last_asking(), Ordering::Relaxed);
 }
 
 /// With [`relay`]: the number of the last send of changed ranges to the
@@ -5727,6 +5734,72 @@ impl Shadow {
             put += merged;
         }
         put
+    }
+
+    /// Of title memory `[from, to)`, which lies in the copy: the parts, by
+    /// pages, where its CPU side may hold other bytes than another copy of the
+    /// same memory that is up to date for the submission being prepared: taken
+    /// for it as well, but at another moment; never taken whole; or written
+    /// since by what landed. `since`: the last asking before that submission's
+    /// preparing began ([`prepared_after`]).
+    pub(crate) fn unsure(&self, from: usize, to: usize, since: u64) -> Vec<(usize, usize)> {
+        let base = self.start as usize / PAGE;
+        let written = crate::watch::noted(from, to);
+        let mut written = written.iter().peekable();
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for page in from / PAGE..to.div_ceil(PAGE) {
+            let last = written.next_if(|w| w.0 == page).map_or(0, |w| w.1);
+            let at = page.checked_sub(base).and_then(|i| copied.get(i)).copied().unwrap_or(0);
+            if at != 0 && last <= at && at <= since {
+                continue;
+            }
+            let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
+            match out.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    /// The card puts this copy's bytes from title address `here` on into `to`
+    /// from `there` on, `len` of them, behind the submission being prepared
+    /// ([`crate::alias`]): so does this with the CPU's sides. What the title
+    /// wrote between the two copies' refreshes is found by the next asking, and
+    /// goes up then; the older of the two values, left on the card under the
+    /// newer one here, would stay. The bytes that were others.
+    ///
+    /// (Both locks, in the order of a landing's: one may be putting what it
+    /// fetched into both.)
+    pub(crate) fn echoed(&self, here: usize, to: &Shadow, there: usize, len: usize) -> usize {
+        const STEP: usize = 1024;
+        if self.card.get().is_none() || to.card.get().is_none() {
+            return 0;
+        }
+        let (mine, theirs) = (Self::merge_mask(here, here + len), Self::merge_mask(there, there + len));
+        let (first, second) = if std::ptr::from_ref(self) < std::ptr::from_ref(to) { ((self, mine), (to, theirs)) } else { ((to, theirs), (self, mine)) };
+        let _first = first.0.merge_write(first.1);
+        let _second = second.0.merge_write(second.1);
+        let (from, at) = (here - self.start as usize, there - to.start as usize);
+        assert!(from + len <= self.len as usize && at + len <= to.len as usize);
+        let mut changed = 0;
+        for i in (0..len).step_by(STEP) {
+            let n = STEP.min(len - i);
+            // SAFETY: inside both copies' CPU sides (checked above), which
+            // the locks keep others from; two copies' memory lies apart.
+            let (new, old) = unsafe {
+                (std::slice::from_raw_parts(self.cpu().add(from + i), n), std::slice::from_raw_parts_mut(to.cpu().add(at + i), n))
+            };
+            if new != old {
+                old.copy_from_slice(new);
+                changed += n;
+            }
+        }
+        if changed > 0 {
+            to.changed(at, at + len);
+        }
+        changed
     }
 
     /// Where the `len` bytes at `now` are not those at `held`, the copy's CPU
