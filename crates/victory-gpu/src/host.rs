@@ -5727,6 +5727,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
+                    crate::knobs::who(16, fence as usize, value as usize);
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -5734,6 +5735,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
+            crate::knobs::who(11, 0, last as usize);
             bury(last);
         }
         stage.next("landing: the rest");
@@ -6301,6 +6303,10 @@ impl Host {
         if late && crate::knobs::on() {
             IN_FRAME.fetch_add(1, Ordering::Relaxed);
             crate::knobs::count(6, 1);
+            if IN_FRAME.load(Ordering::Relaxed) == 1 {
+                crate::knobs::who_line();
+            }
+            crate::knobs::who(10, IN_FRAME.load(Ordering::Relaxed) as usize, STARTED.load(Ordering::Relaxed) as usize + 1);
             crate::knobs::groups_end(IN_FRAME.load(Ordering::Relaxed) == 1);
             knob_wait(1, &[]);
         }
@@ -6439,6 +6445,9 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs, refresh_front().then_some(&parts), this_submission);
+            if late && crate::knobs::on() && crate::knobs::get(crate::knobs::K::Again) != 0 {
+                batch.again(IN_FRAME.load(Ordering::Relaxed) as i64, this_submission);
+            }
             if late && crate::ledger::on() {
                 let mut asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
                 for list in runs {
@@ -6484,6 +6493,7 @@ impl Host {
         stage.next("submit: refreshes ahead of writes");
         if late {
             knob_wait(4, &batch.spans);
+            crate::knobs::who(12, 0, this_submission as usize);
             if crate::knobs::on() {
                 crate::knobs::dump_begin();
                 if crate::knobs::dumping() != 0 {
@@ -6519,6 +6529,7 @@ impl Host {
         crate::watch::ask_once_end();
         split.part(2);
         if late {
+            crate::knobs::who(13, 0, this_submission as usize);
             knob_wait(6, &[]);
         }
         stage.next("submit: snapshots");
@@ -6613,6 +6624,7 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
+            crate::knobs::who(14, 0, this_submission as usize);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             self.card_sent();
@@ -8467,6 +8479,15 @@ impl HostList {
                 if how == 0 || how == 2 {
                     batch.flush();
                 }
+                // Only one of the refreshes due, or all but one.
+                if (10..30).contains(&how) {
+                    let due: Vec<_> = batch.refreshes.iter().map(|r| r.0.clone()).collect();
+                    for (i, shadow) in due.iter().enumerate() {
+                        if (i as i64 == how % 10) == (how < 20) {
+                            batch.flush_one(shadow);
+                        }
+                    }
+                }
                 knob_wait(14, &[]);
                 if !probed.is_empty() {
                     probe_copies(&probed);
@@ -9286,6 +9307,44 @@ impl Batch {
         }
     }
 
+    /// Test aid (`crate::knobs`, `again`): what the frame's first submission refreshes of big copies in the card's memory is refreshed
+    /// in front of the frame's submissions 2 to `again` too, whatever those ask for.
+    fn again(&mut self, in_frame: i64, number: u64) {
+        static BIG: Mutex<Vec<(std::sync::Weak<crate::shadow::Shadow>, usize, usize)>> = Mutex::new(Vec::new());
+        let mut big = BIG.lock().unwrap_or_else(|e| e.into_inner());
+        if in_frame <= 1 {
+            big.clear();
+            big.extend(
+                self.spans
+                    .iter()
+                    .filter(|(shadow, from, to)| *from < *to && *to - *from >= 16 << 20 && shadow.carded())
+                    .map(|(shadow, from, to)| (std::sync::Arc::downgrade(shadow), *from, *to)),
+            );
+            return;
+        }
+        if in_frame > crate::knobs::get(crate::knobs::K::Again) {
+            return;
+        }
+        for (shadow, from, to) in big.iter().filter_map(|(shadow, from, to)| Some((shadow.upgrade()?, *from, *to))) {
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
+            let at = *self.spans_at.entry(key).or_insert_with(|| {
+                shadow.read_by(number);
+                self.spans.push((shadow.clone(), usize::MAX, 0));
+                if self.front_ready {
+                    self.front_ranges.push((usize::MAX, 0));
+                    self.front_given.push(0);
+                }
+                self.spans.len() - 1
+            });
+            let span = &mut self.spans[at];
+            (span.1, span.2) = (span.1.min(from), span.2.max(to));
+            if self.front_ready {
+                let f = &mut self.front_ranges[at];
+                (f.0, f.1) = (f.0.min(from), f.1.max(to));
+            }
+        }
+    }
+
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
     /// order they first come, with the span of all their refreshes.
@@ -9384,6 +9443,12 @@ impl Batch {
         let copied = shadow.update(from, to - from);
         if in_turn {
             shadow.end_in_turn();
+        }
+        if crate::knobs::on() && crate::knobs::get(crate::knobs::K::Who) != 0 {
+            let (low, high) = (crate::knobs::get(crate::knobs::K::WaitFromMb) << 20, crate::knobs::get(crate::knobs::K::WaitToMb) << 20);
+            if (low..high).contains(&(shadow.span().0 as i64)) {
+                crate::knobs::who(15, from, copied);
+            }
         }
         if crate::knobs::on() && copied > 0 {
             let (now, finished) = (STARTED.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed));

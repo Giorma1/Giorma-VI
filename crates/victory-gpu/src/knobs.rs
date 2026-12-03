@@ -50,16 +50,21 @@ pub(crate) enum K {
     /// As its value changes: that many submissions are written to the log, step by step.
     Dump,
     /// With `wait_stage=14`: the wait is behind so many groups of steps (a run of one kind) after the frame's first free placed copy,
-    /// with what came before them done first (`wait_flush`: 0 all of it, 1 only the fills, 2 only the refreshes, 3 nothing).
+    /// with what came before them done first (`wait_flush`: 0 all of it, 1 only the fills, 2 only the refreshes, 3 nothing, 10 + n only the
+    /// n-th of the refreshes due, 20 + n all but that one).
     WaitGroup,
     WaitFlush,
     /// With `wait_stage=14`: the copies the group before the wait refreshed are compared with title memory behind it.
     Probe,
+    /// Who writes title memory from `wait_from_mb` to `wait_to_mb`, and when: written to the log once a frame.
+    Who,
+    /// The big copies that the frame's first submission refreshes are refreshed in front of its submissions 2 to this one too.
+    Again,
 }
 
-const NAMES: [&str; 23] = [
+const NAMES: [&str; 25] = [
     "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn", "placed", "nofill",
-    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump", "wait_group", "wait_flush", "probe",
+    "delay_us", "split_mask", "split_bit", "split_value", "twice", "dump", "wait_group", "wait_flush", "probe", "who", "again",
 ];
 static VALUES: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
@@ -233,4 +238,77 @@ static BEFORE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 
 pub(crate) fn group_before() -> bool {
     BEFORE.swap(false, Relaxed)
+}
+
+/// What happened, in order (`who`): microseconds since the start, the kind and the thread, two numbers.
+static WHO: [[AtomicU64; 4]; 1 << 14] = [const { [const { AtomicU64::new(0) }; 4] }; 1 << 14];
+static WHO_AT: AtomicU64 = AtomicU64::new(0);
+
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// Kinds under 10 are writes of title memory, at `at`, and only those in the addresses asked for are noted.
+pub(crate) fn who(kind: u64, at: usize, what: usize) {
+    if !on() || get(K::Who) == 0 {
+        return;
+    }
+    if kind < 10 && !(((get(K::WaitFromMb) as usize) << 20)..((get(K::WaitToMb) as usize) << 20)).contains(&at) {
+        return;
+    }
+    // SAFETY: no conditions.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let e = &WHO[WHO_AT.fetch_add(1, Relaxed) as usize % WHO.len()];
+    e[0].store(now_us(), Relaxed);
+    e[1].store(kind << 32 | u64::from(thread), Relaxed);
+    e[2].store(at as u64, Relaxed);
+    e[3].store(what as u64, Relaxed);
+}
+
+/// A frame begins: what happened in the one before goes to the log.
+pub(crate) fn who_line() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !on() || get(K::Who) == 0 {
+        return;
+    }
+    let to = WHO_AT.load(Relaxed);
+    let from = LAST.swap(to, Relaxed).max(to.saturating_sub(WHO.len() as u64 - 512));
+    let all: Vec<[u64; 4]> = (from..to).map(|i| WHO[i as usize % WHO.len()].each_ref().map(|a| a.load(Relaxed))).collect();
+    let Some(first) = all.first().map(|e| e[0]) else {
+        return;
+    };
+    // Runs of one kind, by one thread, from one place of the code.
+    let mut out = String::new();
+    let mut i = 0;
+    while i < all.len() {
+        let e = all[i];
+        let kind = e[1] >> 32;
+        let same = |o: &[u64; 4]| o[1] == e[1] && (kind >= 10 || o[3] == e[3]);
+        let n = if kind < 10 { all[i..].iter().take_while(|o| same(o)).count() } else { 1 };
+        let last = all[i + n - 1];
+        use std::fmt::Write;
+        let _ = write!(out, " | {:.1}", (e[0] as f64 - first as f64) / 1000.0);
+        let _ = match kind {
+            10 => write!(out, " N.{} {} begins", e[2], e[3]),
+            11 => write!(out, " landed {}", e[3]),
+            12 => write!(out, " {} front", e[3]),
+            13 => write!(out, " {} steps done", e[3]),
+            14 => write!(out, " {} sent", e[3]),
+            15 => write!(out, " refresh {:#x}: {} KB", e[2], e[3] >> 10),
+            16 => write!(out, " told {:#x}={}", e[2], e[3]),
+            _ => write!(
+                out,
+                "-{:.1} {} {n}x {:#x}..{:#x} by {:#x} thread {}",
+                (last[0] as f64 - first as f64) / 1000.0,
+                ["", "FAULT", "LANDING", "LANDING elsewhere", "our copy", "kernel", "", "", "", ""][kind as usize],
+                all[i..i + n].iter().map(|e| e[2]).min().unwrap_or(0),
+                all[i..i + n].iter().map(|e| e[2]).max().unwrap_or(0),
+                e[3],
+                e[1] as u32
+            ),
+        };
+        i += n;
+    }
+    tracing::info!("who:{out}");
 }

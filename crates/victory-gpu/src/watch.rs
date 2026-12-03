@@ -610,6 +610,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    crate::knobs::who(4, at, len);
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -1995,6 +1996,11 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
     }
+    for (block, others) in &elsewhere {
+        for &other in others {
+            crate::knobs::who(3, other, *block);
+        }
+    }
     for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
         crate::descriptor::host::remapped(other, BLOCK);
     }
@@ -3170,6 +3176,7 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        crate::knobs::who(1, at, r.ExceptionAddress as usize);
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
