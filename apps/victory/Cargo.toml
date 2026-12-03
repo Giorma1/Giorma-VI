@@ -31,5 +31,8 @@ diagnostics = [
     "victory-shader/diagnostics",
 ]
 
+# Switches that change while the title runs (`VICTORY_AB`), for measuring.
+ab = ["victory-hle/ab"]
+
 [lints]
 workspace = true

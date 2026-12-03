@@ -30,6 +30,7 @@ fn asked() -> Option<&'static Asked> {
 static BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `switch` is on now, if it is one of those that change.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
 }

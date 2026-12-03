@@ -56,9 +56,6 @@ pub(crate) fn on() -> bool {
 /// no refresh sends title memory over it while a flight may write it, and
 /// not landed), 2 (landed too).
 fn stage() -> u8 {
-    if crate::knobs::on() {
-        return crate::knobs::get(crate::knobs::K::Picked) as u8;
-    }
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_PICKED_WRITES").as_deref() {
         Ok("1") => 1,

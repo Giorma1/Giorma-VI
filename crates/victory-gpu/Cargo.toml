@@ -24,7 +24,10 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["ab"]
+# Switches that change while the title runs (`VICTORY_AB`), in a build that
+# is otherwise the release one: what a change saves, measured in one run.
+ab = []
 
 [lints]
 workspace = true

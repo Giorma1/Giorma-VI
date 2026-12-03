@@ -49,10 +49,6 @@ mod heap_marks;
 #[cfg(windows)]
 mod memline;
 #[cfg(windows)]
-mod knobs;
-/// Test aid: where a frame sees another frame's bytes.
-mod ledger;
-#[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard, mouse or pad
 /// meanwhile (read by the input module).
@@ -112,7 +108,7 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, feature = "ab"))]
 mod ab;
 #[cfg(windows)]
 mod tdr;

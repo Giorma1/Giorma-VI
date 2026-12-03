@@ -63,7 +63,6 @@ pub(crate) fn frame() {
     let [windows, window_bytes, _, _] = crate::shadow::window_totals();
     let kinds = crate::resource::KINDS.each_ref().map(|c| c.load(Relaxed));
     let [textures, small, staging, buffers] = crate::pool::memory();
-    let split = crate::shadow::SPLIT_SIDES.each_ref().map(|c| c.load(Relaxed));
     let turns = crate::shadow::TURN_STATS.each_ref().map(|c| c.swap(0, Relaxed));
     tracing::info!(
         "memory: the card {} of {} MB, shared with the PC {} of {} MB, the PC has {} MB free; textures the title fills: {} alive {} MB; \
@@ -71,8 +70,7 @@ pub(crate) fn frame() {
          seconds of going); windows of title memory: {} alive {} MB, let go {} ({} MB), made {} ({} MB), of them back within 15 seconds {} ({} MB); allocations a second: {:.0} upload ({:.1} MB), \
          {:.0} shared ({:.1} MB), {:.0} card ({:.1} MB), waited {:.0} ms a second to be resident and {:.0} ms to be mapped; blocks, MB and \
          what of it is held: textures {textures:?}, small ones {small:?}, staging {staging:?}, buffers {buffers:?}; {} refused by the host \
-         since the start; copies that got a second side as they changed under submissions that read them: {} ({} MB), {} had no room, {} \
-         refreshes under readers all the same; put into copies by the card, in its turn: {:.0} a second ({:.1} MB), {} without memory,          {} waits for them; memory the submissions' sends come from: {} MB",
+         since the start; put into copies by the card, in its turn: {:.0} a second ({:.1} MB), {} without memory,          {} waits for them; memory the submissions' sends come from: {} MB",
         mb(used),
         mb(budget),
         mb(shared),
@@ -104,10 +102,6 @@ pub(crate) fn frame() {
         since[16] as f64 / 1e3 / seconds,
         since[18] as f64 / 1e3 / seconds,
         REFUSED.load(Relaxed),
-        split[0],
-        mb(split[1]),
-        split[2],
-        split[3],
         each(turns[0]),
         mb(turns[1]) as f64 / seconds,
         turns[2],

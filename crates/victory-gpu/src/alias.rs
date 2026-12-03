@@ -14,7 +14,7 @@
 //! over the picture in every tenth frame.
 use crate::shadow::Shadow;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const K64: usize = 64 << 10;
 
@@ -51,9 +51,6 @@ pub(crate) fn shown(from: usize, to: usize) -> Vec<(usize, usize, usize)> {
 /// Whether what a submission's shaders write goes into the copies of the same bytes at other addresses too, on the card behind its
 /// lists (`VICTORY_ALIAS=0`: not before it has landed, as it was).
 pub(crate) fn on() -> bool {
-    if crate::knobs::on() {
-        return crate::knobs::get(crate::knobs::K::Alias) >= 4 && crate::shadow::relay() && crate::land::on();
-    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::shadow::relay() && crate::land::on() && std::env::var_os("VICTORY_ALIAS").is_none_or(|v| v != "0"))
 }
@@ -130,10 +127,10 @@ pub(crate) fn echoes(declared: &[Declared]) -> Vec<Pair> {
             .get(&(Arc::as_ptr(&p.to) as usize))
             .is_none_or(|ranges| !ranges.iter().any(|&(a, b)| a < p.there + p.len && b > p.there));
         if !kind {
-            STATS[5].fetch_add(1, Relaxed);
-            STATS[6].fetch_add(p.len as u64, Relaxed);
+            STATS[3].fetch_add(1, Relaxed);
+            STATS[4].fetch_add(p.len as u64, Relaxed);
         } else if !apart {
-            STATS[7].fetch_add(1, Relaxed);
+            STATS[5].fetch_add(1, Relaxed);
         }
         kind && apart
     });
@@ -149,11 +146,11 @@ pub(crate) fn alike(pairs: &[Pair], since: u64) {
     for p in pairs {
         for (a, b) in p.to.unsure(p.there, p.there + p.len, since) {
             let changed = p.from.echoed(p.here + (a - p.there), &p.to, a, b - a);
-            STATS[8].fetch_add((b - a) as u64, Relaxed);
-            STATS[9].fetch_add(changed as u64, Relaxed);
+            STATS[6].fetch_add((b - a) as u64, Relaxed);
+            STATS[7].fetch_add(changed as u64, Relaxed);
         }
     }
-    STATS[10].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    STATS[8].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
 /// The submission being prepared writes the other copies of `pairs` too: refreshes leave those ranges alone until it has landed.
@@ -212,66 +209,10 @@ pub(crate) fn mirrors<'a>(pairs: impl Iterator<Item = &'a Pair>) -> std::collect
     out
 }
 
-/// Test aid ([`crate::knobs`], `alias`): what is in the air, as [`Pair`]s with the submission's number.
-static AIR: Mutex<Vec<(u64, Pair)>> = Mutex::new(Vec::new());
-/// Since the last line: microseconds spent finding pairs, pairs, the bytes of those put into the other copy, refreshes that would have
-/// to wait for a flight, their bytes; pairs of which a copy is not in the card's memory, their bytes; pairs whose other copy the same
-/// submission writes itself; bytes of the CPU's sides looked at ([`alike`]), those that were others, microseconds.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
-
-/// Submission `number` goes to the card.
-pub(crate) fn sent(number: u64, finished: u64, declared: &[Declared]) {
-    let began = std::time::Instant::now();
-    let found = pairs(declared, true);
-    STATS[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-    STATS[1].fetch_add(found.len() as u64, Relaxed);
-    let mut air = AIR.lock().unwrap_or_else(|e| e.into_inner());
-    air.retain(|a| a.0 > finished);
-    air.extend(found.into_iter().map(|p| (number, p)));
-}
-
-/// The number of the last submission in the air whose shaders may write what `spans` (copies, from, to) bring up to date through
-/// another copy; 0: none.
-pub(crate) fn awaited(spans: &[(Arc<Shadow>, usize, usize)], finished: u64, shown_only: bool) -> u64 {
-    let air = AIR.lock().unwrap_or_else(|e| e.into_inner());
-    let by: std::collections::HashMap<usize, (usize, usize)> = spans.iter().map(|(s, a, b)| (Arc::as_ptr(s) as usize, (*a, *b))).collect();
-    let mut last = 0;
-    for (number, p) in air.iter() {
-        if *number <= finished || shown_only && p.here == p.there {
-            continue;
-        }
-        if by.get(&(Arc::as_ptr(&p.to) as usize)).is_some_and(|&(a, b)| p.there < b && p.there + p.len > a) {
-            STATS[3].fetch_add(1, Relaxed);
-            STATS[4].fetch_add(p.len as u64, Relaxed);
-            last = last.max(*number);
-        }
-    }
-    last
-}
-
-fn kind(shadow: &Shadow) -> String {
-    let (start, len) = shadow.span();
-    format!("{}{} {start:#x}+{len:#x}", if shadow.carded() { "card" } else { "pc" }, if shadow.is_window() { " window" } else { "" })
-}
-
-/// Test aid: the pairs of a submission, one line for each two copies.
-pub(crate) fn dump(number: u64, in_frame: u64, declared: &[Declared]) {
-    let mut by: std::collections::BTreeMap<(String, String, bool), (usize, usize, usize, usize)> = std::collections::BTreeMap::new();
-    for p in pairs(declared, true) {
-        let e = by.entry((kind(&p.from), kind(&p.to), p.here == p.there)).or_insert((0, 0, p.here, p.there));
-        e.0 += 1;
-        e.1 += p.len;
-    }
-    let mut all: Vec<_> = by.into_iter().collect();
-    all.sort_by_key(|e| std::cmp::Reverse(e.1.1));
-    for ((from, to, same), (n, bytes, here, at)) in all.iter().take(60) {
-        tracing::info!(
-            "alias: {number} (N.{in_frame}) writes {} KB in {n} pieces through {from}, held {} by {to} (first {here:#x} at {at:#x})",
-            bytes >> 10,
-            if *same { "at the same address" } else { "at ANOTHER ADDRESS" }
-        );
-    }
-}
+/// Since the last line: microseconds spent finding pairs, pairs, the bytes of those put into the other copy; pairs of which a copy is
+/// not in the card's memory, their bytes; pairs whose other copy the same submission writes itself; bytes of the CPU's sides looked at
+/// ([`alike`]), those that were others, microseconds.
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// For the frame-rate line.
 pub(crate) fn log(frames: f64) {
@@ -283,19 +224,16 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "memory the title shows twice, per frame (VICTORY_ALIAS={}): {:.1} ranges that shaders may write are in another copy as well, \
          found in {:.2} ms; {:.1} MB put into the other copy on the card, {:.1} KB looked at in {:.2} ms, {:.1} KB of them others; \
-         left as they were: {:.1} with a copy in the PC's memory ({:.1} KB), {:.1} whose other copy the same submission writes; \
-         {:.1} times a later submission asked for such bytes with the writer in the air ({:.1} MB)",
+         left as they were: {:.1} with a copy in the PC's memory ({:.1} KB), {:.1} whose other copy the same submission writes",
         u8::from(on()),
         per(s[1]),
         per(s[0]) / 1000.0,
         per(s[2]) / (1 << 20) as f64,
-        per(s[8]) / 1024.0,
-        per(s[10]) / 1000.0,
-        per(s[9]) / 1024.0,
-        per(s[5]),
         per(s[6]) / 1024.0,
-        per(s[7]),
+        per(s[8]) / 1000.0,
+        per(s[7]) / 1024.0,
         per(s[3]),
-        per(s[4]) / (1 << 20) as f64,
+        per(s[4]) / 1024.0,
+        per(s[5]),
     );
 }

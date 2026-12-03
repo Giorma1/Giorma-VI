@@ -610,7 +610,6 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    crate::knobs::who(4, at, len);
     let mut j = journal_mut();
     if !j.kept || len == 0 {
         return;
@@ -1106,16 +1105,7 @@ fn again(at: usize, most: u32) -> bool {
         return false;
     }
     AGAIN.set((at, times + 1, Some(now)));
-    FAULTS_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
-}
-
-/// Since the last line of the log: write faults sent back by [`again`].
-static FAULTS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// [`FAULTS_AGAIN`], for a line of the log, which begins anew.
-pub(crate) fn faults_again() -> u64 {
-    FAULTS_AGAIN.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The other views of the pages of the blocks in [`OPENING`]: written by way
@@ -2012,11 +2002,6 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     for &(at, len) in spans {
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
-    }
-    for (block, others) in &elsewhere {
-        for &other in others {
-            crate::knobs::who(3, other, *block);
-        }
     }
     for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
         crate::descriptor::host::remapped(other, BLOCK);
@@ -3193,7 +3178,6 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
-        crate::knobs::who(1, at, r.ExceptionAddress as usize);
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

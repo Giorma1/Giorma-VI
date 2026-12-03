@@ -3210,11 +3210,6 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
     *ranges = out;
 }
 
-/// The newest submission of which all before it have landed too.
-pub(crate) fn finished_number() -> u64 {
-    FINISHED.load(Ordering::Acquire)
-}
-
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -3263,8 +3258,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"))
-        && !(crate::knobs::on() && crate::knobs::get(crate::knobs::K::NoFill) != 0);
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
 }
 
@@ -3929,238 +3923,6 @@ fn out_of_turn(shadow: &std::sync::Arc<crate::shadow::Shadow>) {
     crate::shadow::TURN_STATS[3].fetch_add(1, Ordering::Relaxed);
     relay_wait(WHY_STALE, |_| FINISHED.load(Ordering::Acquire) >= before);
     shadow.leave_turn();
-}
-
-/// Test aid (`dump` of [`crate::knobs`]): the steps of a submission, in the log.
-fn dump_steps(runs: &[&HostList], parts: &[usize], air: &[(usize, usize)], number: u64, own: Option<&card_steps::Taken>) {
-    let name = |shadow: &crate::shadow::Shadow| {
-        let (start, len) = shadow.span();
-        format!(
-            "{start:#x}+{len:#x}{}{}{}",
-            if shadow.carded() { " card" } else { " pc" },
-            if shadow.is_window() { " window" } else { " buffer" },
-            if shadow.written() { " written" } else { "" }
-        )
-    };
-    tracing::info!(
-        "dump: submission {number} (finished {}, the frame's {}., the frame before ended with {}), {} lists, parts begin at {parts:?}, flights \
-         write {} ranges of {} KB",
-        FINISHED.load(Ordering::Relaxed),
-        IN_FRAME.load(Ordering::Relaxed),
-        FRAME_END.load(Ordering::Relaxed),
-        runs.len(),
-        air.len(),
-        air.iter().map(|r| r.1 - r.0).sum::<usize>() >> 10
-    );
-    for &(from, to) in air.iter().take(160) {
-        tracing::info!("dump,   in the air, written: {from:#x}+{:#x} {}", to - from, crate::shadow::peek(from as u64, (to - from) as u64).map_or("none".into(), |s| name(&s)));
-    }
-    for (n, list) in runs.iter().enumerate() {
-        // Runs of refreshes, fills, textures and declared writes in one line each.
-        let mut run = (0usize, 0usize, 0usize);
-        let names = ["", "refreshes", "fills", "textures", "declared writes", "steps of ours that write host memory"];
-        let say = |run: &mut (usize, usize, usize)| {
-            if run.0 != 0 {
-                tracing::info!("dump,   list {n}: {} {} ({} KB)", run.1, names[run.0], run.2 >> 10);
-            }
-            *run = (0, 0, 0);
-        };
-        let mine = list.deferred();
-        for (i, step) in mine.copies.iter().enumerate() {
-            let (kind, bytes) = match step {
-                Step::Refresh(_, _, len) => (1, *len),
-                Step::Fill(_, _, len, _) => (2, *len),
-                Step::Texture(staging) => (3, staging.memory().1),
-                Step::GpuWrite(shadow, at, len) if *len >= 1 << 20 => {
-                    say(&mut run);
-                    tracing::info!("dump,   list {n}, step {i}: shaders may write {at:#x}+{len:#x} of {}", name(shadow));
-                    continue;
-                }
-                Step::GpuWrite(_, _, len) => (4, *len),
-                Step::Host(..) | Step::Plane(..) => (5, 0),
-                Step::Run(_) => {
-                    say(&mut run);
-                    tracing::info!("dump,   list {n}, step {i}: code of ours");
-                    continue;
-                }
-                &Step::Copy(dst, src, len) => {
-                    say(&mut run);
-                    tracing::info!(
-                        "dump,   list {n}, step {i}: CPU copy {src:#x} -> {dst:#x}+{len:#x}{}; flights write its source: {}, its destination: {}; \
-                         host copies: {} -> {}",
-                        if own.is_some_and(|own| own.takes(list, i)) { " (done on the card)" } else { "" },
-                        touches(air, src, src + len),
-                        touches(air, dst, dst + len),
-                        crate::shadow::peek(src as u64, len as u64).map_or("none".into(), |s| name(&s)),
-                        crate::shadow::peek(dst as u64, len as u64).map_or("none".into(), |s| name(&s)),
-                    );
-                    continue;
-                }
-                Step::Placed(p) => {
-                    say(&mut run);
-                    let (src, dst) = (touches(air, p.src, p.src + p.len), touches(air, p.dst, p.dst + p.len));
-                    let (mut a, mut b) = (vec![0u8; p.len], vec![0u8; p.len]);
-                    copy_mapped(a.as_mut_ptr(), p.src as *const u8, p.len, false);
-                    copy_mapped(b.as_mut_ptr(), p.dst as *const u8, p.len, false);
-                    let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-                    let reads = |s: &Step| match s {
-                        Step::Fill(_, src, len, _) if *src < p.dst + p.len && p.dst < *src + *len => Some("fill"),
-                        Step::Refresh(shadow, at, len) if *at < p.dst + p.len && p.dst < *at + *len => {
-                            Some(if std::sync::Arc::ptr_eq(shadow, &p.shadow) { "its copy" } else { "ANOTHER COPY" })
-                        }
-                        _ => None,
-                    };
-                    let mut behind = std::collections::BTreeMap::<&str, usize>::new();
-                    for kind in mine.copies.iter().skip(i + 1).filter_map(reads) {
-                        *behind.entry(kind).or_default() += 1;
-                    }
-                    for later in runs[n + 1..].iter().filter(|l| !std::ptr::eq(**l, *list)) {
-                        for kind in later.deferred().copies.iter().filter_map(reads) {
-                            *behind.entry(kind).or_default() += 1;
-                        }
-                    }
-                    tracing::info!(
-                        "dump,   list {n}, step {i}: copy at its place {:#x} -> {:#x}+{:#x}, {}; flights write its source: {src}, its destination: \
-                         {dst}; in title memory {differ} bytes differ; {} -> {}; read behind it by {behind:?}",
-                        p.src,
-                        p.dst,
-                        p.len,
-                        if p.by_upload() { "through upload memory" } else { "out of a host copy" },
-                        crate::shadow::peek(p.src as u64, p.len as u64).map_or("none".into(), |s| name(&s)),
-                        name(&p.shadow),
-                    );
-                    continue;
-                }
-            };
-            if run.0 != kind {
-                say(&mut run);
-                run.0 = kind;
-            }
-            run.1 += 1;
-            run.2 += bytes;
-        }
-        say(&mut run);
-    }
-}
-
-/// Test aid: how the copies in `probed` (from, to) differ from title memory now, in 4 KB pages, and whether the journal knows.
-fn probe_copies(probed: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
-    let number = STARTED.load(Ordering::Relaxed);
-    for (shadow, from, to) in probed {
-        let (start, len) = shadow.span();
-        let (start, end) = (start as usize, (start + len) as usize);
-        let (from, to) = ((*from).max(start), (*to).min(end));
-        let known = shadow.nothing_new(from, to - from);
-        let mut title = vec![0u8; 4096];
-        let mut pages = Vec::new();
-        let mut at = from;
-        while at < to {
-            let n = (4096 - at % 4096).min(to - at);
-            if read_into(at as *const u8, &mut title[..n]) {
-                // SAFETY: inside the copy's mapping; a look that may be torn.
-                let held = unsafe { std::slice::from_raw_parts(shadow.card_data().add(at - start), n) };
-                if held != &title[..n] {
-                    let dwords = held.chunks(4).zip(title[..n].chunks(4)).filter(|(a, b)| a != b).count();
-                    let first = held.iter().zip(&title[..n]).position(|(a, b)| a != b).unwrap_or(0);
-                    pages.push((at, first, dwords));
-                }
-            }
-            at += n;
-        }
-        tracing::info!(
-            "probe {number}: {start:#x}+{len:#x}{}{}{} refreshed {from:#x}..{to:#x}: {} pages differ{}: {}",
-            if shadow.carded() { " card" } else { " pc" },
-            if shadow.is_window() { " window" } else { " buffer" },
-            if shadow.written() { " written" } else { "" },
-            pages.len(),
-            if known { " and the journal says nothing is new" } else { "" },
-            pages.iter().take(40).map(|(at, first, dwords)| format!("{:#x}({dwords})", at + first)).collect::<Vec<_>>().join(" ")
-        );
-    }
-}
-
-/// Of the frame being submitted: how many submissions it has had, and the number of the present before it.
-static IN_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FRAME_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Test aid ([`crate::knobs`]): if this is the place in a submission asked for, and the submission one of those asked for, it waits
-/// here until the frames before its own have landed. `spans`: what it refreshes, where that is known.
-fn knob_wait(stage: i64, spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
-    use crate::knobs::{K, get};
-    if !crate::knobs::on() {
-        return;
-    }
-    let finished = FINISHED.load(Ordering::Acquire);
-    if stage == 4 {
-        for (shadow, from, to) in spans {
-            if !shadow.carded() && shadow.read_in_the_air(finished) && !shadow.nothing_new(*from, *to - *from) {
-                let ordered = crate::shadow::ordered_since(*from, *to, finished);
-                crate::knobs::count(2, 1);
-                crate::knobs::count(3, (*to - *from) as u64);
-                if ordered {
-                    crate::knobs::count(4, 1);
-                    crate::knobs::count(5, (*to - *from) as u64);
-                }
-            }
-        }
-    }
-    // Title memory that flights' shaders write through one copy, asked for by the refresh of another.
-    let elsewhere = |spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]| -> (u64, u64) {
-        let air = line().written.clone();
-        let (mut n, mut bytes) = (0, 0);
-        for (shadow, from, to) in spans {
-            if !touches(&air, *from, *to) || shadow.in_place() {
-                continue;
-            }
-            // (The parts of the span that the copy itself has declared do not count.)
-            let first = air.partition_point(|r| r.1 <= *from);
-            let part: usize = air[first..]
-                .iter()
-                .take_while(|r| r.0 < *to)
-                .filter(|r| !shadow.writes_pending_in(r.0.max(*from), r.1.min(*to)))
-                .map(|r| r.1.min(*to) - r.0.max(*from))
-                .sum();
-            if part > 0 {
-                n += 1;
-                bytes += part as u64;
-            }
-        }
-        (n, bytes)
-    };
-    if stage == 4 {
-        let (n, bytes) = elsewhere(spans);
-        crate::knobs::count(8, n);
-        crate::knobs::count(9, bytes);
-    }
-    if get(K::WaitStage) != stage {
-        return;
-    }
-    let at = IN_FRAME.load(Ordering::Relaxed) as i64;
-    let until = FRAME_END.load(Ordering::Acquire);
-    if at < get(K::WaitFirst) || (get(K::WaitLast) > 0 && at > get(K::WaitLast)) || finished >= until {
-        return;
-    }
-    let when = get(K::WaitWhen);
-    if when >= 2 {
-        let (low, high) = ((get(K::WaitFromMb) as usize) << 20, (get(K::WaitToMb) as usize) << 20);
-        let due = when == 5 && elsewhere(spans).0 > 0 || when != 5 && spans.iter().any(|(shadow, from, to)| {
-            (high == 0 || *from < high && *to > low)
-                && !shadow.carded()
-                && shadow.read_in_the_air(finished)
-                && !shadow.nothing_new(*from, *to - *from)
-                && (when == 2 || crate::shadow::ordered_since(*from, *to, finished) == (when == 3))
-        });
-        if !due {
-            return;
-        }
-    }
-    let began = std::time::Instant::now();
-    match get(K::DelayUs) {
-        0 => relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= until),
-        us => std::thread::sleep(std::time::Duration::from_micros(us as u64)),
-    }
-    crate::knobs::count(0, 1);
-    crate::knobs::count(1, began.elapsed().as_micros() as u64);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -5727,7 +5489,6 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                crate::ledger::landing(flights[0].number, flights[flights.len() - 1].number);
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
                 let mut back: Vec<Declared> = Vec::new();
@@ -5793,7 +5554,6 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::knobs::who(16, fence as usize, value as usize);
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -5801,7 +5561,6 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            crate::knobs::who(11, 0, last as usize);
             bury(last);
         }
         stage.next("landing: the rest");
@@ -6130,16 +5889,6 @@ impl Host {
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
         drop(submitted);
-        if crate::knobs::on() {
-            crate::knobs::count(7, 1);
-            let before = FRAME_END.swap(number, Ordering::AcqRel);
-            IN_FRAME.store(0, Ordering::Relaxed);
-            match crate::knobs::get(crate::knobs::K::PresentWait) {
-                1 => relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= before),
-                2 => relay_wait(WHY_SYNC, |line| line.line.is_empty() && !line.settling),
-                _ => {}
-            }
-        }
         number
     }
 
@@ -6366,16 +6115,6 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
-        if late && crate::knobs::on() {
-            IN_FRAME.fetch_add(1, Ordering::Relaxed);
-            crate::knobs::count(6, 1);
-            if IN_FRAME.load(Ordering::Relaxed) == 1 {
-                crate::knobs::who_line();
-            }
-            crate::knobs::who(10, IN_FRAME.load(Ordering::Relaxed) as usize, STARTED.load(Ordering::Relaxed) as usize + 1);
-            crate::knobs::groups_end(IN_FRAME.load(Ordering::Relaxed) == 1);
-            knob_wait(1, &[]);
-        }
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
@@ -6418,9 +6157,6 @@ impl Host {
             }
         }
         ahead.part(13);
-        if late {
-            knob_wait(2, &[]);
-        }
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted. (Begun first:
         // again after a wait for flights, whose landings wrote title memory,
@@ -6504,26 +6240,10 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        if late {
-            knob_wait(3, &[]);
-        }
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs, refresh_front().then_some(&parts), this_submission);
-            if late && crate::knobs::on() && crate::knobs::get(crate::knobs::K::Again) != 0 {
-                batch.again(IN_FRAME.load(Ordering::Relaxed) as i64, this_submission);
-            }
-            if late && crate::ledger::on() {
-                let mut asked: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-                for list in runs {
-                    asked.extend(list.deferred().copies.iter().filter_map(|step| match step {
-                        Step::Refresh(shadow, at, len) => Some((shadow.clone(), *at, *len)),
-                        _ => None,
-                    }));
-                }
-                crate::ledger::prepared(this_submission, asked.iter().map(|(shadow, at, len)| (shadow, *at, *len)));
-            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.1 < s.2 && s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -6557,36 +6277,12 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
-        if late {
-            knob_wait(4, &batch.spans);
-            let how = if crate::knobs::on() { crate::knobs::get(crate::knobs::K::Alias) } else { 0 };
-            if matches!(how, 1..=3) {
-                let until = crate::alias::awaited(&batch.spans, FINISHED.load(Ordering::Acquire), how <= 2);
-                if how >= 2 && until > FINISHED.load(Ordering::Acquire) {
-                    let began = std::time::Instant::now();
-                    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= until);
-                    crate::knobs::count(0, 1);
-                    crate::knobs::count(1, began.elapsed().as_micros() as u64);
-                }
-            }
-            crate::knobs::who(12, 0, this_submission as usize);
-            if crate::knobs::on() {
-                crate::knobs::dump_begin();
-                if crate::knobs::dumping() != 0 {
-                    dump_steps(runs, &parts, &air, this_submission, own.as_ref());
-                }
-            }
-        }
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        if late {
-            knob_wait(5, &[]);
-            crate::knobs::dump_at(2);
-        }
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
@@ -6599,16 +6295,9 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
-        crate::knobs::dump_at(3);
-        let dumped = crate::knobs::dumping() != 0;
         batch.flush();
-        crate::knobs::dump_at(0);
         crate::watch::ask_once_end();
         split.part(2);
-        if late {
-            crate::knobs::who(13, 0, this_submission as usize);
-            knob_wait(6, &[]);
-        }
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -6639,13 +6328,6 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = std::mem::take(&mut batch.declared);
-        if late && crate::knobs::on() && matches!(crate::knobs::get(crate::knobs::K::Alias), 1..=3) {
-            let all = crate::picked::with(declared.clone(), &picked.written);
-            crate::alias::sent(this_submission, FINISHED.load(Ordering::Acquire), &all);
-            if dumped {
-                crate::alias::dump(this_submission, IN_FRAME.load(Ordering::Relaxed), &all);
-            }
-        }
         // The copies of what they write that the title shows at another
         // address: written by the same submission, behind its lists.
         let echoed = if flown && crate::alias::on() {
@@ -6669,9 +6351,6 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
-        if late {
-            knob_wait(7, &[]);
-        }
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
@@ -6682,9 +6361,6 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         split.part(15);
-        if late {
-            knob_wait(8, &[]);
-        }
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -6720,7 +6396,6 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
-            crate::knobs::who(14, 0, this_submission as usize);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             self.card_sent();
@@ -7314,9 +6989,6 @@ impl HostList {
             return;
         };
         let found = coming.wait();
-        if crate::ledger::on() {
-            found.iter().for_each(|(shadow, from, to)| crate::ledger::asks(crate::ledger::HEAP, shadow, *from, *to - *from));
-        }
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
         deferred
@@ -8564,34 +8236,7 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        let grouped = crate::knobs::on() && crate::knobs::get(crate::knobs::K::WaitStage) == 14;
         for (i, step) in self.deferred().copies.iter().enumerate() {
-            if grouped && crate::knobs::group(std::mem::discriminant(step), std::ptr::from_ref(self) as usize) {
-                let how = crate::knobs::get(crate::knobs::K::WaitFlush);
-                if how == 0 || how == 1 {
-                    batch.fill();
-                }
-                // Test aid: what the copies of this group's refreshes do not hold when the frames before have landed.
-                let probed = if crate::knobs::get(crate::knobs::K::Probe) != 0 { batch.refreshes.clone() } else { Vec::new() };
-                if how == 0 || how == 2 {
-                    batch.flush();
-                }
-                // Only one of the refreshes due, or all but one.
-                if (10..30).contains(&how) {
-                    let due: Vec<_> = batch.refreshes.iter().map(|r| r.0.clone()).collect();
-                    for (i, shadow) in due.iter().enumerate() {
-                        if (i as i64 == how % 10) == (how < 20) {
-                            batch.flush_one(shadow);
-                        }
-                    }
-                }
-                knob_wait(14, &[]);
-                if !probed.is_empty() {
-                    probe_copies(&probed);
-                }
-            } else if grouped && crate::knobs::get(crate::knobs::K::Probe) != 0 && crate::knobs::group_before() {
-                batch.flush();
-            }
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -8604,8 +8249,6 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written();
-                    knob_wait(9, &[]);
-                    crate::shadow::note_ordered(dst, len, STARTED.load(Ordering::Relaxed));
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8646,17 +8289,9 @@ impl HostList {
                     batch.fill();
                     if free {
                         batch.title_written();
-                        knob_wait(10, &[]);
-                        crate::shadow::note_ordered(p.dst, p.len, STARTED.load(Ordering::Relaxed));
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
-                    }
-                    if free {
-                        knob_wait(13, &[]);
-                        if grouped {
-                            crate::knobs::groups_begin();
-                        }
                     }
                     (started, p.len)
                 }
@@ -8675,7 +8310,6 @@ impl HostList {
                     let started = std::time::Instant::now();
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
-                        knob_wait(11, &[]);
                         // (It may write anywhere, a heap's records too.)
                         if crate::heap_marks::on() {
                             crate::heap_marks::prep_wrote();
@@ -9325,7 +8959,7 @@ impl Batch {
     /// Each is told that submission `number` reads it
     /// ([`crate::shadow::Shadow::read_by`]).
     fn copy_spans(&mut self, runs: &[&HostList], front_parts: Option<&[usize]>, number: u64) {
-        let own_sides = crate::shadow::puts_in_turn() || crate::shadow::own_sides() != 0 || crate::knobs::on();
+        let turns = crate::shadow::puts_in_turn();
         self.spans.clear();
         self.spans_at.clear();
         self.front_ready = front_parts.is_some();
@@ -9351,7 +8985,7 @@ impl Batch {
                             match self.spans_at.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(at) => *at.get(),
                                 std::collections::hash_map::Entry::Vacant(place) => {
-                                    if own_sides {
+                                    if turns {
                                         shadow.read_by(number);
                                     }
                                     let idx = self.spans.len();
@@ -9400,44 +9034,6 @@ impl Batch {
                     }
                     _ => {}
                 }
-            }
-        }
-    }
-
-    /// Test aid (`crate::knobs`, `again`): what the frame's first submission refreshes of big copies in the card's memory is refreshed
-    /// in front of the frame's submissions 2 to `again` too, whatever those ask for.
-    fn again(&mut self, in_frame: i64, number: u64) {
-        static BIG: Mutex<Vec<(std::sync::Weak<crate::shadow::Shadow>, usize, usize)>> = Mutex::new(Vec::new());
-        let mut big = BIG.lock().unwrap_or_else(|e| e.into_inner());
-        if in_frame <= 1 {
-            big.clear();
-            big.extend(
-                self.spans
-                    .iter()
-                    .filter(|(shadow, from, to)| *from < *to && *to - *from >= 16 << 20 && shadow.carded())
-                    .map(|(shadow, from, to)| (std::sync::Arc::downgrade(shadow), *from, *to)),
-            );
-            return;
-        }
-        if in_frame > crate::knobs::get(crate::knobs::K::Again) {
-            return;
-        }
-        for (shadow, from, to) in big.iter().filter_map(|(shadow, from, to)| Some((shadow.upgrade()?, *from, *to))) {
-            let key = std::sync::Arc::as_ptr(&shadow) as usize;
-            let at = *self.spans_at.entry(key).or_insert_with(|| {
-                shadow.read_by(number);
-                self.spans.push((shadow.clone(), usize::MAX, 0));
-                if self.front_ready {
-                    self.front_ranges.push((usize::MAX, 0));
-                    self.front_given.push(0);
-                }
-                self.spans.len() - 1
-            });
-            let span = &mut self.spans[at];
-            (span.1, span.2) = (span.1.min(from), span.2.max(to));
-            if self.front_ready {
-                let f = &mut self.front_ranges[at];
-                (f.0, f.1) = (f.0.min(from), f.1.max(to));
             }
         }
     }
@@ -9526,51 +9122,11 @@ impl Batch {
         let in_turn = send::turns(shadow) && shadow.begin_in_turn(STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
         if !in_turn {
             out_of_turn(shadow);
-            match crate::shadow::own_sides() {
-                0 => {}
-                own => {
-                    let finished = FINISHED.load(Ordering::Acquire);
-                    if !shadow.carded() && shadow.read_in_the_air(finished) && (own == 1 || crate::shadow::ordered_since(from, to, finished)) {
-                        shadow.split_sides();
-                    }
-                }
-            }
         }
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         if in_turn {
             shadow.end_in_turn();
-        }
-        if crate::knobs::on() && crate::knobs::get(crate::knobs::K::Who) != 0 {
-            let (low, high) = (crate::knobs::get(crate::knobs::K::WaitFromMb) << 20, crate::knobs::get(crate::knobs::K::WaitToMb) << 20);
-            if (low..high).contains(&(shadow.span().0 as i64)) {
-                crate::knobs::who(15, from, copied);
-            }
-        }
-        if crate::knobs::on() && copied > 0 {
-            let (now, finished) = (STARTED.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed));
-            if !in_turn && !shadow.carded() && finished + 1 < now {
-                crate::knobs::count(10, 1);
-                crate::knobs::count(11, copied as u64);
-                if shadow.written() {
-                    crate::knobs::count(12, 1);
-                    crate::knobs::count(13, copied as u64);
-                }
-            }
-            if crate::knobs::dumping() != 0 {
-                let (start, len) = shadow.span();
-                tracing::info!(
-                    "dump, {}: a refresh of {from:#x}+{:#x} brought {copied:#x} bytes to the copy of {start:#x}+{len:#x}{}{}{}{}{}{}",
-                    ["", "in front", "a step", "the last flush"][crate::knobs::dumping().clamp(0, 3) as usize],
-                    to - from,
-                    if shadow.carded() { " card" } else { " pc" },
-                    if shadow.is_window() { " window" } else { " buffer" },
-                    if shadow.written() { " written" } else { "" },
-                    if in_turn { " in turn" } else { "" },
-                    if shadow.read_in_the_air(finished) { " read in the air" } else { "" },
-                    if crate::shadow::ordered_since(from, to, now - 1) { " (a copy of the title's wrote into it)" } else { "" },
-                );
-            }
         }
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -9622,38 +9178,6 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Test aid (`crate::knobs`): in two goes, with a wait for the frames before between them.
-        let (mut due, mut spans) = (due, spans);
-        if crate::knobs::on() && crate::knobs::get(crate::knobs::K::WaitStage) == 12 {
-            use crate::knobs::{K, get};
-            if get(K::Twice) != 0 {
-                let (first, again) = (spans.clone(), due.clone());
-                crate::shadow::wide_each(first.len() + again.len(), move |u| match first.get(u) {
-                    Some((shadow, from, to)) => {
-                        if !shadow.nothing_new(*from, *to - *from) {
-                            Self::update(shadow, *from, *to);
-                        }
-                    }
-                    None => again[u - first.len()].refresh(),
-                });
-                knob_wait(12, &[]);
-                crate::ledger::second(true);
-            } else {
-                let (second, first): (Vec<_>, Vec<_>) = spans.into_iter().partition(|s| crate::knobs::later(&s.0));
-                let textures = get(K::SplitMask) & crate::knobs::TEXTURES != 0;
-                let front = if textures { Vec::new() } else { std::mem::take(&mut due) };
-                crate::shadow::wide_each(first.len() + front.len(), move |u| match first.get(u) {
-                    Some((shadow, from, to)) => {
-                        if !shadow.nothing_new(*from, *to - *from) {
-                            Self::update(shadow, *from, *to);
-                        }
-                    }
-                    None => front[u - first.len()].refresh(),
-                });
-                knob_wait(12, &[]);
-                spans = second;
-            }
-        }
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
@@ -9696,7 +9220,6 @@ impl Batch {
                 Self::update(shadow, *from, *to);
             }
         });
-        crate::ledger::second(false);
         if ahead {
             crate::watch::ask_ahead_done();
         }

@@ -41,9 +41,8 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
     /// Where the CPU writes it: `buffer`'s mapping, or, with two sides
-    /// ([`Card`]), the CPU's side's. Changes once at most, when a copy of one
-    /// side gets its second ([`Shadow::split_sides`]).
-    data: std::sync::atomic::AtomicPtr<u8>,
+    /// ([`Card`]), the CPU's side's.
+    data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -101,15 +100,11 @@ pub(crate) struct Shadow {
     /// one let go and another made may share it.
     id: u64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
-    /// own memory, and this is the rest of the copy. Also of a copy whose
-    /// `buffer` is in the PC's memory, from the moment on that it changes
-    /// while submissions in the air read it ([`Shadow::split_sides`]).
+    /// own memory, and this is the rest of the copy.
     card: std::sync::OnceLock<Card>,
     /// The last two submissions whose lists read it, the newer first
     /// ([`Shadow::read_by`]).
     readers: [AtomicU64; 2],
-    /// Whether its second side was made by [`Shadow::split_sides`].
-    split: std::sync::atomic::AtomicBool,
     /// The last submission the card puts bytes into the copy for, in its turn
     /// ([`Shadow::begin_in_turn`]), and the submission the refresh going on
     /// gives its bytes to the card for (0: none, the CPU puts them in).
@@ -3020,11 +3015,7 @@ impl Drop for Shadow {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
-        let split = *self.split.get_mut();
         if let Some(card) = self.card.get_mut() {
-            if split {
-                SPLIT_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            }
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
@@ -3640,9 +3631,6 @@ unsafe impl Sync for Shadow {}
 /// kept twice. Copies that shaders write are left as they were: what they wrote
 /// is found by a snapshot of the copy, which must hold the title's bytes.
 pub(crate) fn puts_in_turn() -> bool {
-    if crate::knobs::on() {
-        return crate::knobs::get(crate::knobs::K::Turn) != 0;
-    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PUTS_IN_TURN").is_none_or(|v| v != "0"))
 }
@@ -3680,81 +3668,10 @@ pub(crate) fn put_turns_now(turns: &Turns) {
 /// where shaders began to write a copy.
 pub(crate) static TURN_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Whether a copy of one side gets a second one when it is about to change
-/// under submissions in the air that read it (`VICTORY_OWN_SIDES=1`; off by
-/// default), and at most how many bytes of such sides there are
-/// (`VICTORY_OWN_SIDES_MB`, 256).
-///
-/// A copy of one side is a buffer of the PC's memory that the CPU writes where
-/// the card reads it. With the present sent ahead the next frame is prepared
-/// while the card still draws the last one, and what its refreshes put into
-/// such a buffer the last frame's draws read as well, those that come after it,
-/// and some of them half of it: vertices of two moments in one mesh, a stretched
-/// triangle for one frame. (What the title's CPU writes it does not write while
-/// the card reads it; but what a landing puts into title memory, and the title's
-/// own buffer copies, reach other copies of the same bytes by the same refresh,
-/// and those are the card's commands, not the CPU's.) Gone with the frames one
-/// behind the other (`VICTORY_LATE_WAIT=2`), for a third of the frame rate.
-///
-/// Two sides for every copy (`VICTORY_WINDOWS_OWN=1`) take the memory of all of
-/// them again, and nearly none of them ever changes: of 10,000 windows of title
-/// memory some dozens do. These are found the moment it matters: here.
-pub(crate) fn own_sides() -> u8 {
-    own_sides_set().0
-}
-
-fn own_sides_set() -> (u8, u64) {
-    if crate::knobs::on() {
-        use crate::knobs::{K, get};
-        return (get(K::Own) as u8, (get(K::OwnMb) as u64) << 20);
-    }
-    static SET: std::sync::OnceLock<(u8, u64)> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
-        let own = match std::env::var("VICTORY_OWN_SIDES").as_deref() {
-            Ok("1") => 1,
-            Ok("2") => 2,
-            _ => 0,
-        };
-        (own, std::env::var("VICTORY_OWN_SIDES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20)
-    })
-}
-
-/// For every 4 KiB of title memory (its address folded into 64 GB) the last submission whose preparation wrote it for a command of
-/// the title's: a buffer copy, which on the console the card does in its turn, behind the frames before, and which the CPU does here
-/// as soon as the submission is prepared.
-static ORDERED: [std::sync::atomic::AtomicU32; 1 << 24] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 24];
-
-fn ordered_at(page: usize) -> &'static std::sync::atomic::AtomicU32 {
-    &ORDERED[page & (ORDERED.len() - 1)]
-}
-
-/// Submission `number` writes `[at, at + len)` for a buffer copy of the title's ([`ORDERED`]).
-pub(crate) fn note_ordered(at: usize, len: usize, number: u64) {
-    if len > 0 && (own_sides() == 2 || crate::knobs::on()) {
-        for page in at / KERNEL_PAGE..=(at + len - 1) / KERNEL_PAGE {
-            ordered_at(page).store(number as u32, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Whether a buffer copy of the title's wrote into `[from, to)` in a submission behind `finished`.
-pub(crate) fn ordered_since(from: usize, to: usize, finished: u64) -> bool {
-    from < to && (from / KERNEL_PAGE..=(to - 1) / KERNEL_PAGE).any(|page| u64::from(ordered_at(page).load(Ordering::Relaxed)) > finished)
-}
-
-/// Copies that got their second side so ([`Shadow::split_sides`]) since the
-/// start, their bytes, those that did not for want of memory or room, and
-/// refreshes of copies of one side under submissions that read them all the same
-/// (shaders write them, or there was no room).
-pub(crate) static SPLIT_SIDES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-/// Bytes alive of sides made so.
-static SPLIT_BYTES: AtomicU64 = AtomicU64::new(0);
-
 impl Shadow {
     /// Where the CPU writes the copy.
     fn cpu(&self) -> *mut u8 {
-        self.data.load(Ordering::Relaxed)
+        self.data
     }
 
     /// Lists of submission `number` read the copy (they refresh it). Told once
@@ -3784,10 +3701,7 @@ impl Shadow {
         // (Begun for this submission it stays so for it: a list that writes the
         // copy may be recorded meanwhile, and is a later submission's.)
         let turned = self.turned.load(Ordering::Relaxed);
-        // (Test: whatever is in the air may read it. A view in the title's bindless table is refreshed by one list a frame, and read by
-        // those of every later submission of the frame, which say nothing of it.)
-        let read = self.read_in_the_air(finished) || crate::knobs::on() && crate::knobs::get(crate::knobs::K::Turn) >= 2 && finished + 1 < number;
-        if turned != number && (self.written.load(Ordering::Relaxed) || !read && turned <= finished) {
+        if turned != number && (self.written.load(Ordering::Relaxed) || !self.read_in_the_air(finished) && turned <= finished) {
             return false;
         }
         TURNS
@@ -3830,72 +3744,6 @@ impl Shadow {
         // SAFETY: offsets inside the copy, and so inside its mapping.
         crate::host::copy_mapped(unsafe { self.cpu().add(from) }, (start + from) as *const u8, to - from, false);
         self.changed(from, to);
-    }
-
-    /// The copy is about to change ([`Shadow::update`]) while submissions in the
-    /// air read it: from here on the CPU writes a side of its own, and what
-    /// changes goes to the side the card reads at its place in the queue, as with
-    /// any copy of two sides. Nothing if it has two, is no copy
-    /// (`crate::inplace`), is mapped card memory, or shaders are declared to
-    /// write it now. The thread that submits, or one of its helpers with this
-    /// copy to itself.
-    pub(crate) fn split_sides(self: &Arc<Self>) {
-        if self.card.get().is_some() || self.place.is_some() || self.mapped || self.len >= 1 << 30 {
-            return;
-        }
-        // (What shaders write in a copy of one side is found by its snapshot:
-        // not changed under them.)
-        if self.has_pending.load(Ordering::Acquire) || self.written.load(Ordering::Relaxed) || !cards() {
-            SPLIT_SIDES[3].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let size = self.width();
-        if SPLIT_BYTES.fetch_add(size, Ordering::Relaxed) + size > own_sides_set().1 {
-            SPLIT_BYTES.fetch_sub(size, Ordering::Relaxed);
-            SPLIT_SIDES[2].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let made = host().filter(|h| h.card_ready()).and_then(|h| h.shared_buffer(size));
-        let Some((staging, data)) = made else {
-            SPLIT_BYTES.fetch_sub(size, Ordering::Relaxed);
-            SPLIT_SIDES[2].fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        crate::host::name(&staging, || format!("title memory {:#x}+{:#x}, the CPU's side", self.start, self.len));
-        // SAFETY: two mappings of at least `len` bytes; nothing writes the old one
-        // now (no shader is declared to, and refreshes of this copy are this
-        // thread's).
-        unsafe { std::ptr::copy_nonoverlapping(self.cpu().cast_const(), data, self.len as usize) };
-        let card = Card {
-            staging,
-            before: Mutex::default(),
-            dirty: Mutex::default(),
-            sent: Mutex::default(),
-            touched: Default::default(),
-            me: std::sync::OnceLock::new(),
-            size,
-        };
-        if self.card.set(card).is_err() {
-            SPLIT_BYTES.fetch_sub(size, Ordering::Relaxed);
-            return;
-        }
-        self.data.store(data, Ordering::Release);
-        // (Counted as any side of its kind, and taken off with it: `Drop`.)
-        if self.window { &WINDOW_CARD_BYTES } else { &CARD_BYTES[0] }.fetch_add(size, Ordering::Relaxed);
-        self.split.store(true, Ordering::Relaxed);
-        carded(self);
-        let n = SPLIT_SIDES[0].fetch_add(1, Ordering::Relaxed) + 1;
-        SPLIT_SIDES[1].fetch_add(size, Ordering::Relaxed);
-        if n <= 64 || n.is_power_of_two() {
-            tracing::info!(
-                n,
-                start = format_args!("{:#x}", self.start),
-                len = self.len,
-                window = self.window,
-                mb = SPLIT_BYTES.load(Ordering::Relaxed) >> 20,
-                "a copy of title memory changed while submissions in the air read it: it has two sides from here on (VICTORY_OWN_SIDES=1)"
-            );
-        }
     }
 
     /// The host GPU address of a title address inside the buffer.
@@ -3986,7 +3834,7 @@ impl Shadow {
             landing: Default::default(),
             width: Default::default(),
             buffer,
-            data: std::sync::atomic::AtomicPtr::new(data),
+            data,
             gpu,
             start,
             len,
@@ -4010,7 +3858,6 @@ impl Shadow {
             },
             card: std::sync::OnceLock::new(),
             readers: [const { AtomicU64::new(0) }; 2],
-            split: Default::default(),
             turned: AtomicU64::new(0),
             in_turn: Default::default(),
             window: false,
@@ -4751,10 +4598,6 @@ impl Shadow {
                 return Ok(Some(runs));
             }
             let runs = changed_runs(title, held);
-            if crate::ledger::on() && !runs.is_empty() {
-                let (now, finished) = (PREPARED.load(Ordering::Relaxed), crate::host::finished_number());
-                crate::ledger::changed(self, lo, held, title, now, finished, "under writes");
-            }
             for &(r, m) in &runs {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
@@ -5107,9 +4950,6 @@ impl Shadow {
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
-                        if crate::ledger::on() && crate::ledger::in_second() {
-                            crate::ledger::again(self, at, held, title, PREPARED.load(Ordering::Relaxed));
-                        }
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
@@ -5129,13 +4969,7 @@ impl Shadow {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let by_words = || match if crate::knobs::on() { crate::knobs::get(crate::knobs::K::Words) } else { 0 } {
-            0 => false,
-            1 => self.write_combined(),
-            2 => self.write_combined() || self.written.load(Ordering::Relaxed),
-            _ => true,
-        };
-        let Some(card) = self.card.get().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed() || by_words()) else {
+        let Some(card) = self.card.get().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.get().is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
@@ -5194,17 +5028,6 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.cpu().add(from - start) };
-        if crate::ledger::on() && from < to && (self.card.get().is_none() || crate::ledger::in_second()) {
-            let mut title = vec![0u8; to - from];
-            crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
-            // SAFETY: as above.
-            let held = unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) };
-            if crate::ledger::in_second() {
-                crate::ledger::again(self, from, held, &title, PREPARED.load(Ordering::Relaxed));
-            }
-            let why = if self.written.load(Ordering::Relaxed) { "refresh, written" } else { "refresh" };
-            crate::ledger::changed(self, from, held, &title, PREPARED.load(Ordering::Relaxed), crate::host::finished_number(), why);
-        }
         if self.card.get().is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
@@ -5266,11 +5089,6 @@ impl Shadow {
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
-    }
-
-    /// Whether it is a window of title memory outside buffers.
-    pub(crate) fn is_window(&self) -> bool {
-        self.window
     }
 
     /// Whether shaders were ever declared to write it.
@@ -6427,10 +6245,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        let shadow = Shadow::new(buffer, data, gpu, key.0, len);
         if let Some(card) = card {
-        let _ = shadow.card.set(card);
-    }
+            let _ = shadow.card.set(card);
+        }
         let shadow = Arc::new(shadow);
         if shadow.card.get().is_some() {
             carded(&shadow);

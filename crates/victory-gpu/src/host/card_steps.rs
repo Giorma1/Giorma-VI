@@ -211,13 +211,6 @@ fn parse_placed_wait(v: Option<&str>) -> PlacedWait {
 }
 
 pub(super) fn placed_wait() -> PlacedWait {
-    if crate::knobs::on() {
-        return match crate::knobs::get(crate::knobs::K::Placed) {
-            0 => PlacedWait::Off,
-            1 => PlacedWait::Narrow,
-            _ => PlacedWait::Refuse,
-        };
-    }
     static SET: OnceLock<PlacedWait> = OnceLock::new();
     *SET.get_or_init(|| parse_placed_wait(std::env::var("VICTORY_PLACED_WAIT").ok().as_deref()))
 }

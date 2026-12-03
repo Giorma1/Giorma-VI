@@ -612,14 +612,6 @@ unsafe fn piece_at(
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
-    if crate::ledger::on() && !copy.is_null() {
-        for &(from, to) in parts {
-            // SAFETY: the caller's.
-            let (old, new) = unsafe { (std::slice::from_raw_parts(held.add(from), to - from), std::slice::from_raw_parts(now.add(from), to - from)) };
-            // SAFETY: the job that has the piece holds its copy.
-            crate::ledger::landed(unsafe { &*copy }, title + from, old, new);
-        }
-    }
     // From here until the piece is put the runtime changes no mapping: our
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
@@ -630,10 +622,6 @@ unsafe fn piece_at(
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
     // stays; else it is opened once for the piece.
-    if !copy.is_null() {
-        // SAFETY: the job that has the piece holds its copy.
-        crate::knobs::who(2, title, unsafe { &*copy }.span().0 as usize);
-    }
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
     if beside.is_none() {
