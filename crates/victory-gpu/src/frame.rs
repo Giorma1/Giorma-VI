@@ -174,6 +174,43 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// With a frame interval of ours ([`interval_override`]): menus, logos and
+/// loading screens (frames of a handful of draws) still begin at most 60 times
+/// a second (`VICTORY_LIGHT_FRAMES=0`: as fast as they are made). At an
+/// interval of a millisecond the main menu ran at 460 frames a second, the card
+/// at 80 degrees and two processors busy with it while the world loads
+/// (2026-12-03); the title's own 30 a second never did that.
+fn rest_after_a_light_frame() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LIGHT_FRAMES").is_none_or(|v| v != "0") && asked().is_none() && interval_override().is_some()
+    }) {
+        return;
+    }
+    /// When the last frame began, and the draws so far then.
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    #[cfg(windows)]
+    let drawn = crate::draw::drawn();
+    #[cfg(not(windows))]
+    let drawn = 0u64;
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((began, before)) = *last {
+        let left = light_rest(drawn.saturating_sub(before), began.elapsed());
+        if !left.is_zero() {
+            std::thread::sleep(left);
+        }
+    }
+    *last = Some((Instant::now(), drawn));
+}
+
+/// How long the next frame is held back after one of `draws` draws that took
+/// `took` so far ([`rest_after_a_light_frame`]).
+fn light_rest(draws: u64, took: Duration) -> Duration {
+    /// The main menu has 4 to 12, the emptiest view of the world over a thousand.
+    const LIGHT: u64 = 64;
+    if draws < LIGHT { SIXTIETH.saturating_sub(took) } else { Duration::ZERO }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -222,6 +259,7 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        rest_after_a_light_frame();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
@@ -340,6 +378,14 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menus_are_held_at_sixty_a_second_and_the_world_is_not() {
+        let ms = Duration::from_millis;
+        assert_eq!(light_rest(8, ms(2)), SIXTIETH - ms(2));
+        assert_eq!(light_rest(8, ms(40)), Duration::ZERO, "a slow menu waits for nothing more");
+        assert_eq!(light_rest(1500, ms(2)), Duration::ZERO);
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {

@@ -29,7 +29,7 @@
 //!
 //! `VICTORY_SAMPLER_ORDER=0`: in the order each process makes them, as before.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -49,11 +49,15 @@ type Words = [u32; 10];
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Those made so far in this process, for [`know`]'s quick answer.
-static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
+/// Those made so far in this process and the place of each (the how manieth it
+/// was), for [`know`]'s quick answer and for [`places`].
+static SEEN: RwLock<Option<HashMap<Words, u32>>> = RwLock::new(None);
+
+/// Whether one of them was refused: their places are not the driver's then.
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Made {
-    known: HashSet<Words>,
+    known: HashMap<Words, u32>,
     /// The root signatures that hold them: kept, so that the driver keeps
     /// their places.
     kept: Vec<ID3D12RootSignature>,
@@ -110,11 +114,25 @@ pub(crate) fn know(samplers: &[StaticSampler]) {
     let words: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     {
         let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
-        if seen.as_ref().is_some_and(|seen| words.iter().all(|w| seen.contains(w))) {
+        if seen.as_ref().is_some_and(|seen| words.iter().all(|w| seen.contains_key(w))) {
             return;
         }
     }
     sync(&host.device, &words);
+}
+
+/// The places in the list, in their order, of a pipeline's static samplers (all
+/// stages'): what the driver puts into the compiled pipeline. `None` if they are
+/// this process's own (no list, or a sampler of it refused).
+pub(crate) fn places<'a>(samplers: impl Iterator<Item = &'a StaticSampler>) -> Option<Vec<u32>> {
+    if !on() || REFUSED.load(std::sync::atomic::Ordering::Relaxed) || DIR.get().is_none() {
+        return None;
+    }
+    let host = crate::host::host_made()?;
+    let supported = aniso_point_mip(&host.device);
+    let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.as_ref()?;
+    samplers.map(|s| seen.get(&words(s, supported)).copied()).collect()
 }
 
 fn aniso_point_mip(device: &ID3D12Device) -> bool {
@@ -192,30 +210,39 @@ fn open_alone() -> Option<std::fs::File> {
 /// process has made in all.
 fn sync(device: &ID3D12Device, mine: &[Words]) -> usize {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
+    let made = made.get_or_insert_with(|| Made { known: HashMap::new(), kept: Vec::new() });
     let mut file = open_alone();
     let mut listed = String::new();
     if let Some(file) = &mut file {
         let _ = file.read_to_string(&mut listed);
     }
     let mut new = Vec::new();
-    for w in listed.lines().filter_map(parse) {
-        if made.known.insert(w) {
-            new.push(w);
+    let mut take = |known: &mut HashMap<Words, u32>, w: Words| {
+        let place = known.len() as u32;
+        let first = !known.contains_key(&w);
+        if first {
+            known.insert(w, place);
+            new.push((w, place));
         }
+        first
+    };
+    for w in listed.lines().filter_map(parse) {
+        take(&mut made.known, w);
     }
     let mut added = String::new();
     for w in mine {
-        if made.known.insert(*w) {
-            new.push(*w);
+        if take(&mut made.known, *w) {
             added.push_str(&line(w));
             added.push('\n');
         }
     }
-    for w in &new {
+    for (w, _) in &new {
         match root_with(device, w) {
             Ok(root) => made.kept.push(root),
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
+            Err(e) => {
+                REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused");
+            }
         }
     }
     if let Some(file) = &mut file

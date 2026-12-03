@@ -2602,6 +2602,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
     let (Some((high, low, cap)), Some([budget, used, ..])) = (slot_evict_settings(), video) else {
         return;
     };
+    // (What the texture blocks have free is room already, as in `room`: a piece
+    // let go does not lower what the card counts until its whole block goes,
+    // and without this a pass would take 256 MB more every second.)
+    let used = used.saturating_sub(crate::pool::texture_room());
     static RING: std::sync::Mutex<std::collections::VecDeque<(u64, u64)>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
@@ -3193,6 +3197,10 @@ fn host_texture_as(
         texture = None;
     }
     if let Some(t) = &texture {
+        // (As one cut from a block: with the pool on only.)
+        if !pc && !reserved && fills(desc) && clear_value.is_none() && crate::pool::on() {
+            crate::pool::made_now(t);
+        }
         if pc {
             use std::sync::atomic::Ordering::Relaxed;
             // SAFETY: a plain query of the texture's size.

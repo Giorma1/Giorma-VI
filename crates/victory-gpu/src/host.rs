@@ -359,6 +359,12 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// For the memory line (`crate::memline`): times and microseconds of
+/// [`resident`], then of [`mapped`], since the start.
+pub(crate) fn waited_for_memory() -> [u64; 4] {
+    [&RESIDENT[0], &RESIDENT[1], &MAPPED[0], &MAPPED[1]].map(|c| c.load(Ordering::Relaxed))
+}
+
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1967,12 +1973,11 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played. In
+/// every build: a lost device in a player's log names the address then.
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults"))
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -6142,7 +6147,7 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs, refresh_front().then_some(&parts));
+            batch.copy_spans(runs, refresh_front().then_some(&parts), this_submission);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.1 < s.2 && s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -8839,7 +8844,11 @@ impl Batch {
     /// shaders may be writing are looked at ([`Batch::stale_under_flights`]).
     /// When `front_parts` is given, also gathers [`Batch::refresh_front`]'s
     /// spans and due textures in the same walk over the steps.
-    fn copy_spans(&mut self, runs: &[&HostList], front_parts: Option<&[usize]>) {
+    ///
+    /// Each is told that submission `number` reads it
+    /// ([`crate::shadow::Shadow::read_by`]).
+    fn copy_spans(&mut self, runs: &[&HostList], front_parts: Option<&[usize]>, number: u64) {
+        let own_sides = crate::shadow::own_sides();
         self.spans.clear();
         self.spans_at.clear();
         self.front_ready = front_parts.is_some();
@@ -8865,6 +8874,9 @@ impl Batch {
                             match self.spans_at.entry(key) {
                                 std::collections::hash_map::Entry::Occupied(at) => *at.get(),
                                 std::collections::hash_map::Entry::Vacant(place) => {
+                                    if own_sides {
+                                        shadow.read_by(number);
+                                    }
                                     let idx = self.spans.len();
                                     place.insert(idx);
                                     self.spans.push((shadow.clone(), usize::MAX, 0));
@@ -8993,8 +9005,12 @@ impl Batch {
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    fn update(shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
         let started = std::time::Instant::now();
+        // It may change under submissions in the air that read it.
+        if crate::shadow::own_sides() && !shadow.carded() && shadow.read_in_the_air(FINISHED.load(Ordering::Acquire)) {
+            shadow.split_sides();
+        }
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
         let us = started.elapsed().as_micros() as u64;
@@ -9026,7 +9042,7 @@ impl Batch {
         // The copies refreshed, by address: as the submission's one asking
         // found them, or found here.
         if !self.front_ready {
-            self.copy_spans(runs, Some(parts));
+            self.copy_spans(runs, Some(parts), STARTED.load(Ordering::Acquire));
         }
         let due = std::mem::take(&mut self.front_due);
         let mut all_ahead = true;
@@ -9866,6 +9882,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::memline::frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -10962,6 +10979,10 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (cut from a block, with `VICTORY_POOL_BUFFERS=1`)
+        if let Some(made) = crate::pool::buffer(self, size) {
+            return Some(made);
+        }
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::shared()
@@ -11024,6 +11045,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::memline::refused();
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -11156,6 +11178,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::memline::refused();
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
@@ -11235,12 +11258,14 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
     text
 }
 
-/// Whether `texture` lies in a heap of the card's memory (a block's, or one of
-/// its own there), not in the PC's (`crate::resource::textures_in_pc`).
+/// Whether `texture` was cut from a block of the card's memory
+/// (`crate::pool::texture`): only such a one may be named in an aliasing
+/// barrier. One of its own (in the PC's memory,
+/// `crate::resource::textures_in_pc`, or too large for a block) is refused
+/// there, and the whole list with it: with blocks of 64 MiB no texture was too
+/// large, with blocks of 16 MiB the first of more than 8 MiB ended the run.
 pub(crate) fn in_card_heap(texture: &ID3D12Resource) -> bool {
-    let mut props = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a plain query into a struct of ours.
-    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }.is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_DEFAULT)
+    crate::pool::of_a_block(texture)
 }
 
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
