@@ -10,7 +10,7 @@
 //! ([`changed`]). The log says every ten seconds through which copies it happened, how often, and an example.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::shadow::Shadow;
@@ -23,18 +23,56 @@ pub(crate) fn on() -> bool {
 /// Asked ranges longer than this are kept apart: a view of all that is left of a heap says little of what is read.
 const WIDE: usize = 1 << 20;
 
-/// What a submission's lists asked for: from, to, the copy's number.
+/// What asks for a range of a copy, a bit each: a draw's vertices, its indices, a root view, an indirect command's records, a view in
+/// a table, the once-a-frame pass over all the heap's views.
+pub(crate) const VERTEX: u8 = 1;
+pub(crate) const INDEX: u8 = 2;
+pub(crate) const ROOT: u8 = 4;
+pub(crate) const RECORDS: u8 = 8;
+pub(crate) const TABLE: u8 = 16;
+pub(crate) const HEAP: u8 = 32;
+
+type Asks = HashMap<(u64, usize, usize), u8>;
+static ASKS: [Mutex<Option<Asks>>; 64] = [const { Mutex::new(None) }; 64];
+
+fn asks_of(id: u64, at: usize) -> &'static Mutex<Option<Asks>> {
+    &ASKS[(id as usize ^ at >> 8) % ASKS.len()]
+}
+
+/// `[at, at + len)` of `shadow` is asked for by a command of the kind `what`.
+pub(crate) fn asks(what: u8, shadow: &Shadow, at: u64, len: u64) {
+    if !on() {
+        return;
+    }
+    let (start, size) = shadow.span();
+    let len = len.min(start + size - at);
+    let mut asks = asks_of(shadow.id(), at as usize).lock().unwrap_or_else(|e| e.into_inner());
+    *asks.get_or_insert_default().entry((shadow.id(), at as usize, len as usize)).or_default() |= what;
+}
+
+fn kinds_of_ask(id: u64, at: usize, len: usize) -> u8 {
+    let asks = asks_of(id, at).lock().unwrap_or_else(|e| e.into_inner());
+    asks.as_ref().and_then(|a| a.get(&(id, at, len)).copied()).unwrap_or_default()
+}
+
+fn kinds_named(kinds: u8) -> String {
+    let names = ["vertices", "indices", "root", "records", "table", "heap"];
+    let named: Vec<&str> = names.iter().enumerate().filter(|(i, _)| kinds >> i & 1 != 0).map(|(_, n)| *n).collect();
+    if named.is_empty() { "other".to_owned() } else { named.join("+") }
+}
+
+/// What a submission's lists asked for: from, to, the copy's number, what asked.
 struct Sub {
     number: u64,
     /// In order of their start, with the furthest end so far.
-    reads: Vec<(usize, usize, u64)>,
+    reads: Vec<(usize, usize, u64, u8)>,
     most: Vec<usize>,
-    wide: Vec<(usize, usize, u64)>,
+    wide: Vec<(usize, usize, u64, u8)>,
 }
 
 impl Sub {
     /// The asked ranges that meet `[from, to)`.
-    fn meeting(&self, from: usize, to: usize, mut f: impl FnMut(&(usize, usize, u64), bool)) {
+    fn meeting(&self, from: usize, to: usize, mut f: impl FnMut(&(usize, usize, u64, u8), bool)) {
         let mut i = self.reads.partition_point(|r| r.0 < to);
         while i > 0 && self.most[i - 1] > from {
             i -= 1;
@@ -85,7 +123,7 @@ pub(crate) fn prepared<'a>(number: u64, reads: impl Iterator<Item = (&'a Arc<Sha
             if told.insert(shadow.id()) {
                 kinds.insert(shadow.id(), kind_of(shadow));
             }
-            if len > WIDE { &mut wide } else { &mut narrow }.push((at, at + len, shadow.id()));
+            if len > WIDE { &mut wide } else { &mut narrow }.push((at, at + len, shadow.id(), kinds_of_ask(shadow.id(), at, len)));
         }
     }
     narrow.sort_unstable();
@@ -119,6 +157,9 @@ enum What {
     MaybeStale,
     /// The CPU changed it in the copy under a submission in the air that reads it there.
     Under,
+    /// Refreshed once more behind the landings of the frames before (`twice` of `crate::knobs`): what the submission would have read
+    /// otherwise.
+    Second,
 }
 
 #[derive(Default, Clone)]
@@ -128,14 +169,16 @@ struct Event {
     /// The last one: address, length, the first dword before and behind it, the asked range, how many submissions lie between.
     last: (usize, usize, u32, u32, (usize, usize), u64),
     frames: std::collections::HashSet<u64>,
+    /// What asked for it.
+    kinds: u8,
 }
 
 /// By what it is, the copy written, the copy read, and whether the asked range is a wide one.
 static EVENTS: Mutex<Option<HashMap<(What, u64, u64, bool, &'static str), Event>>> = Mutex::new(None);
 /// All of them, by [`What`] and wide or not: times, bytes.
-static SUMS: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] }; 6];
+static SUMS: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
 
-fn note(what: What, writer: u64, reader: u64, wide: bool, why: &'static str, last: (usize, usize, u32, u32, (usize, usize), u64)) {
+fn note(what: What, writer: u64, reader: u64, wide: bool, why: &'static str, kinds: u8, last: (usize, usize, u32, u32, (usize, usize), u64)) {
     let sum = &SUMS[what as usize * 2 + usize::from(wide)];
     sum[0].fetch_add(1, Relaxed);
     sum[1].fetch_add(last.1 as u64, Relaxed);
@@ -144,6 +187,7 @@ fn note(what: What, writer: u64, reader: u64, wide: bool, why: &'static str, las
     e.times += 1;
     e.bytes += last.1 as u64;
     e.last = last;
+    e.kinds |= kinds;
     e.frames.insert(crate::frame::current());
 }
 
@@ -187,7 +231,7 @@ pub(crate) fn landed(copy: &Shadow, title: usize, old: &[u8], new: &[u8]) {
             let what = if sub.number > last { What::Stale } else { What::MaybeStale };
             sub.meeting(at, at + len, |r, wide| {
                 if r.2 != copy.id() {
-                    note(what, copy.id(), r.2, wide, "landing", (at, len, was, is, (r.0, r.1), sub.number - last.min(sub.number)));
+                    note(what, copy.id(), r.2, wide, "landing", r.3, (at, len, was, is, (r.0, r.1), sub.number - last.min(sub.number)));
                 }
             });
         }
@@ -213,10 +257,42 @@ pub(crate) fn changed(copy: &Shadow, title: usize, old: &[u8], new: &[u8], now: 
         for sub in &subs {
             sub.meeting(at, at + len, |r, wide| {
                 if r.2 == copy.id() {
-                    note(What::Under, copy.id(), r.2, wide, why, (at, len, was, is, (r.0, r.1), now - sub.number));
+                    note(What::Under, copy.id(), r.2, wide, why, r.3, (at, len, was, is, (r.0, r.1), now - sub.number));
                 }
             });
         }
+    });
+}
+
+/// Whether the second go of a submission's refreshes is on.
+static SECOND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn second(on: bool) {
+    SECOND.store(on, Ordering::Release);
+}
+
+pub(crate) fn in_second() -> bool {
+    SECOND.load(Ordering::Acquire)
+}
+
+/// A refresh puts `new` (title memory from `title` on) into `copy`, which holds `old`, in the second go.
+pub(crate) fn again(copy: &Shadow, title: usize, old: &[u8], new: &[u8], now: u64) {
+    let sub = {
+        let all = SUBS.read().unwrap_or_else(|e| e.into_inner());
+        all.iter().rev().find(|s| s.number == now).cloned()
+    };
+    let Some(sub) = sub else {
+        return;
+    };
+    runs(title, old, new, |at, len, was, is| {
+        let why = if crate::watch::landed_lately(at, len, 2) { "a landing's" } else { "the CPU's" };
+        let mut narrow = false;
+        sub.meeting(at, at + len, |r, wide| {
+            if r.2 == copy.id() && !(wide && narrow) {
+                narrow |= !wide;
+                note(What::Second, copy.id(), r.2, wide, why, r.3, (at, len, was, is, (r.0, r.1), 0));
+            }
+        });
     });
 }
 
@@ -229,8 +305,9 @@ pub(crate) fn line() {
     let s: Vec<u64> = SUMS.iter().flatten().map(|n| n.swap(0, Relaxed)).collect();
     tracing::info!(
         "ledger, in ten seconds: read through another copy before it had landed: {} changes ({} KB), {} ({} KB) of wide views; perhaps: \
-         {} ({} KB), {} ({} KB); changed in a copy of one side under its readers: {} ({} KB), {} ({} KB) of wide views",
-        s[0], s[1] >> 10, s[2], s[3] >> 10, s[4], s[5] >> 10, s[6], s[7] >> 10, s[8], s[9] >> 10, s[10], s[11] >> 10
+         {} ({} KB), {} ({} KB); changed in a copy of one side under its readers: {} ({} KB), {} ({} KB) of wide views; new in the second          go: {} ({} KB), {} ({} KB) of wide views",
+        s[0], s[1] >> 10, s[2], s[3] >> 10, s[4], s[5] >> 10, s[6], s[7] >> 10, s[8], s[9] >> 10, s[10], s[11] >> 10, s[12], s[13] >> 10,
+        s[14], s[15] >> 10
     );
     let kinds = KINDS.read().unwrap_or_else(|e| e.into_inner());
     let none = HashMap::new();
@@ -246,19 +323,20 @@ pub(crate) fn line() {
             if k.flags & 4 != 0 { " written" } else { "" }
         )
     };
-    for (what, title) in [(What::Stale, "stale"), (What::Under, "under"), (What::MaybeStale, "perhaps stale")] {
+    for (what, title) in [(What::Second, "second"), (What::Stale, "stale"), (What::Under, "under"), (What::MaybeStale, "perhaps stale")] {
         for wide in [false, true] {
             let mut some: Vec<_> = all.iter().filter(|(k, _)| k.0 == what && k.3 == wide).collect();
             some.sort_by_key(|(_, e)| std::cmp::Reverse((e.frames.len(), e.times)));
-            for ((_, writer, reader, _, why), e) in some.into_iter().take(if wide { 6 } else { 16 }) {
+            for ((_, writer, reader, _, why), e) in some.into_iter().take(if what == What::Second { 40 } else if wide { 6 } else { 16 }) {
                 let (at, len, was, is, asked, between) = e.last;
                 tracing::info!(
-                    "ledger, {title}{}: {} in {} frames, {} bytes: {} -> {} ({why}); last {at:#x}+{len:#x} {was:08x}>{is:08x} ({:.4}>{:.4}), \
+                    "ledger, {title}{}: {} in {} frames, {} bytes, {}: {} -> {} ({why}); last {at:#x}+{len:#x} {was:08x}>{is:08x} ({:.4}>{:.4}), \
                      asked {:#x}+{:#x}, {between} submissions apart",
                     if wide { " (wide)" } else { "" },
                     e.times,
                     e.frames.len(),
                     e.bytes,
+                    kinds_named(e.kinds),
                     name(*writer),
                     if reader == writer { "itself".to_owned() } else { name(*reader) },
                     f32::from_bits(was),

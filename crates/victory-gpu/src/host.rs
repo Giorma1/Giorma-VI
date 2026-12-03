@@ -4002,7 +4002,10 @@ fn knob_wait(stage: i64, spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize,
         }
     }
     let began = std::time::Instant::now();
-    relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= until);
+    match get(K::DelayUs) {
+        0 => relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= until),
+        us => std::thread::sleep(std::time::Duration::from_micros(us as u64)),
+    }
     crate::knobs::count(0, 1);
     crate::knobs::count(1, began.elapsed().as_micros() as u64);
 }
@@ -7044,6 +7047,9 @@ impl HostList {
             return;
         };
         let found = coming.wait();
+        if crate::ledger::on() {
+            found.iter().for_each(|(shadow, from, to)| crate::ledger::asks(crate::ledger::HEAP, shadow, *from, *to - *from));
+        }
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
         deferred
@@ -9247,6 +9253,38 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+        // Test aid (`crate::knobs`): in two goes, with a wait for the frames before between them.
+        let (mut due, mut spans) = (due, spans);
+        if crate::knobs::on() && crate::knobs::get(crate::knobs::K::WaitStage) == 12 {
+            use crate::knobs::{K, get};
+            if get(K::Twice) != 0 {
+                let (first, again) = (spans.clone(), due.clone());
+                crate::shadow::wide_each(first.len() + again.len(), move |u| match first.get(u) {
+                    Some((shadow, from, to)) => {
+                        if !shadow.nothing_new(*from, *to - *from) {
+                            Self::update(shadow, *from, *to);
+                        }
+                    }
+                    None => again[u - first.len()].refresh(),
+                });
+                knob_wait(12, &[]);
+                crate::ledger::second(true);
+            } else {
+                let (second, first): (Vec<_>, Vec<_>) = spans.into_iter().partition(|s| crate::knobs::later(&s.0));
+                let textures = get(K::SplitMask) & crate::knobs::TEXTURES != 0;
+                let front = if textures { Vec::new() } else { std::mem::take(&mut due) };
+                crate::shadow::wide_each(first.len() + front.len(), move |u| match first.get(u) {
+                    Some((shadow, from, to)) => {
+                        if !shadow.nothing_new(*from, *to - *from) {
+                            Self::update(shadow, *from, *to);
+                        }
+                    }
+                    None => front[u - first.len()].refresh(),
+                });
+                knob_wait(12, &[]);
+                spans = second;
+            }
+        }
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
@@ -9289,6 +9327,7 @@ impl Batch {
                 Self::update(shadow, *from, *to);
             }
         });
+        crate::ledger::second(false);
         if ahead {
             crate::watch::ask_ahead_done();
         }

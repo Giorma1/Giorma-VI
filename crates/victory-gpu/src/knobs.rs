@@ -37,16 +37,51 @@ pub(crate) enum K {
     Placed,
     /// 1: as with `VICTORY_FILL_TITLE=0`.
     NoFill,
+    /// Where it would wait it sleeps so many microseconds instead, whatever is in the air.
+    DelayUs,
+    /// With `wait_stage=12`: the refreshes in front of a submission's steps are done in two goes with the wait between them. The kinds of
+    /// copies that are left for the second (a bit each, [`kind`]); all others come first.
+    SplitMask,
+    /// Of those kinds only the copies whose address, spread, has bit `split_bit - 1` as `split_value` (0: all).
+    SplitBit,
+    SplitValue,
+    /// With `wait_stage=12`: the second go is all of them once more.
+    Twice,
 }
 
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 19] = [
     "wait_first", "wait_last", "wait_stage", "wait_when", "wait_from_mb", "wait_to_mb", "own", "own_mb", "words", "present_wait", "picked", "turn", "placed", "nofill",
+    "delay_us", "split_mask", "split_bit", "split_value", "twice",
 ];
 static VALUES: [AtomicI64; NAMES.len()] = [const { AtomicI64::new(0) }; NAMES.len()];
 
 /// The value of `k` now.
 pub(crate) fn get(k: K) -> i64 {
     VALUES[k as usize].load(Relaxed)
+}
+
+/// The kind of a copy, a bit: 1 on the PC's side alone and never written by shaders, 2 the same of a window, 4 and 8 written by them,
+/// 16 to 128 the same four with two sides. (256: textures.)
+pub(crate) fn kind(shadow: &crate::shadow::Shadow) -> i64 {
+    1 << (i64::from(shadow.is_window()) + 2 * i64::from(shadow.written()) + 4 * i64::from(shadow.carded()))
+}
+
+/// Textures, as a [`kind`].
+pub(crate) const TEXTURES: i64 = 256;
+
+/// Whether the refresh of `shadow` is left for the second go (`split_mask`).
+pub(crate) fn later(shadow: &crate::shadow::Shadow) -> bool {
+    let mask = get(K::SplitMask);
+    if kind(shadow) & mask == 0 {
+        return false;
+    }
+    let (start, _) = shadow.span();
+    let (low, high) = ((get(K::WaitFromMb) as u64) << 20, (get(K::WaitToMb) as u64) << 20);
+    if high != 0 && !(low..high).contains(&start) {
+        return false;
+    }
+    let bit = get(K::SplitBit);
+    bit == 0 || ((start >> 8).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (40 + bit - 1) & 1) as i64 == get(K::SplitValue)
 }
 
 /// Whether there is a file of them.

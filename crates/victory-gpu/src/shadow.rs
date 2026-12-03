@@ -5097,6 +5097,9 @@ impl Shadow {
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
+                        if crate::ledger::on() && crate::ledger::in_second() {
+                            crate::ledger::again(self, at, held, title, PREPARED.load(Ordering::Relaxed));
+                        }
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
@@ -5181,11 +5184,14 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.cpu().add(from - start) };
-        if crate::ledger::on() && self.card.get().is_none() && from < to {
+        if crate::ledger::on() && from < to && (self.card.get().is_none() || crate::ledger::in_second()) {
             let mut title = vec![0u8; to - from];
             crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
             // SAFETY: as above.
             let held = unsafe { std::slice::from_raw_parts(at.cast_const(), to - from) };
+            if crate::ledger::in_second() {
+                crate::ledger::again(self, from, held, &title, PREPARED.load(Ordering::Relaxed));
+            }
             let why = if self.written.load(Ordering::Relaxed) { "refresh, written" } else { "refresh" };
             crate::ledger::changed(self, from, held, &title, PREPARED.load(Ordering::Relaxed), crate::host::finished_number(), why);
         }
