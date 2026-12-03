@@ -342,7 +342,42 @@ pub(crate) fn card_room_kept() -> u64 {
 }
 
 /// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+static CARDED: Mutex<Carded> = Mutex::new(Carded { short: BTreeMap::new(), long: BTreeMap::new(), kept: 0 });
+
+/// Copies by where their title memory begins (and their number), with where
+/// it ends. Those of [`LONG_FROM`] bytes and more apart: few, and of the
+/// others what holds an address begins close below it.
+struct Carded {
+    short: BTreeMap<(u64, u64), (u64, std::sync::Weak<Shadow>)>,
+    long: BTreeMap<(u64, u64), (u64, std::sync::Weak<Shadow>)>,
+    /// How many there were when those let go were last dropped.
+    kept: usize,
+}
+
+impl Carded {
+    fn add(&mut self, shadow: &Arc<Shadow>) {
+        const FEW: usize = 1024;
+        let map = if shadow.len >= LONG_FROM { &mut self.long } else { &mut self.short };
+        map.insert((shadow.start, shadow.id), (shadow.start + shadow.len, Arc::downgrade(shadow)));
+        if self.short.len() + self.long.len() >= 2 * self.kept.max(FEW) {
+            for map in [&mut self.short, &mut self.long] {
+                map.retain(|_, (_, weak)| weak.strong_count() > 0);
+            }
+            self.kept = self.short.len() + self.long.len();
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = Arc<Shadow>> + '_ {
+        self.short.values().chain(self.long.values()).filter_map(|(_, weak)| weak.upgrade())
+    }
+
+    /// Those that hold any of `[from, to)`.
+    fn holding(&self, from: u64, to: u64) -> Vec<Arc<Shadow>> {
+        let near = self.short.range((from.saturating_sub(LONG_FROM), 0)..(to, 0));
+        let far = self.long.range(..(to, 0));
+        near.chain(far).filter(|(_, (end, _))| *end > from).filter_map(|(_, (_, weak))| weak.upgrade()).collect()
+    }
+}
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -354,17 +389,11 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// card's memory; the copies let go are dropped from the list once it has
 /// doubled since that was last done.
 fn carded(shadow: &Arc<Shadow>) {
-    static KEPT: AtomicUsize = AtomicUsize::new(0);
     let Some(card) = shadow.card.get() else {
         return;
     };
     let _ = card.me.set(Arc::downgrade(shadow));
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push(Arc::downgrade(shadow));
-    if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
-        carded.retain(|weak| weak.strong_count() > 0);
-        KEPT.store(carded.len(), Ordering::Relaxed);
-    }
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).add(shadow);
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -385,7 +414,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).all().count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -804,8 +833,15 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
+///
+/// (Every copy in the card's memory was looked at for each of the title's
+/// buffer copies, several thousand: 5% of the submitting thread, run hall1.)
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    if len == 0 {
+        return;
+    }
+    let holding = CARDED.lock().unwrap_or_else(|e| e.into_inner()).holding(dst as u64, (dst + len) as u64);
+    for shadow in holding {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
@@ -824,7 +860,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).all().collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -901,6 +937,62 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+#[cfg(test)]
+mod carded_tests {
+    use super::{Carded, LONG_FROM, Shadow};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// What holds any byte of a range is found, whatever its size, and nothing
+    /// else; those let go are not given.
+    #[test]
+    fn copies_in_the_cards_memory_are_found_by_address() {
+        let mut held: Vec<Arc<Shadow>> = Vec::new();
+        let mut all = Carded { short: BTreeMap::new(), long: BTreeMap::new(), kept: 0 };
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % n
+        };
+        const ALL: u64 = 64 << 20;
+        for i in 0..3000u64 {
+            let start = (1 << 32) + below(ALL);
+            let len = match below(20) {
+                0 => LONG_FROM + below(3 << 20),
+                1 => LONG_FROM - 1 + below(3),
+                _ => 1 + below(200 << 10),
+            };
+            // (Never read or written here.)
+            let shadow = Shadow::unbacked(start, std::ptr::null_mut(), len, true);
+            all.add(&shadow);
+            held.push(shadow);
+            if i % 3 == 2 {
+                // (The test's copies are never let go: what is kept of one is.)
+                let gone = held.swap_remove(below(held.len() as u64) as usize);
+                let map = if gone.len >= LONG_FROM { &mut all.long } else { &mut all.short };
+                if let Some(kept) = map.get_mut(&(gone.start, gone.id)) {
+                    kept.1 = std::sync::Weak::new();
+                }
+            }
+        }
+        for _ in 0..2000 {
+            let from = (1 << 32) + below(ALL);
+            let most = if below(4) == 0 { 4 << 20 } else { 500 };
+            let to = from + 1 + below(most);
+            let mut found: Vec<u64> = all.holding(from, to).iter().map(|s| s.id()).collect();
+            found.sort_unstable();
+            let over = |s: &&Arc<Shadow>| s.span().0 < to && s.span().0 + s.span().1 > from;
+            let mut right: Vec<u64> = held.iter().filter(over).map(|s| s.id()).collect();
+            right.sort_unstable();
+            assert_eq!(found, right, "{from:#x}..{to:#x}");
+        }
+        assert_eq!(all.all().count(), held.len());
+        assert!(all.short.len() + all.long.len() < 2 * 1024 + 1000);
+    }
 }
 
 #[cfg(test)]
