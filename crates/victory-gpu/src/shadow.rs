@@ -5413,7 +5413,7 @@ impl Shadow {
     pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
         // SAFETY: an interface pointer nothing calls.
         let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
-        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        let shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             let _ = shadow.card.set(Card {
                 staging: none(),
@@ -5717,7 +5717,7 @@ mod land_tests {
         let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
-        let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
+        let shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         let _ = shadow.card.set(Card {
             staging: buffer,
             before: Mutex::default(),

@@ -8247,8 +8247,7 @@ impl HostList {
                     {
                         copies += 1;
                     }
-                    batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8286,9 +8285,8 @@ impl HostList {
                         crate::heap_marks::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
-                    batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8349,7 +8347,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -8649,9 +8647,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
-    /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Staging buffers (by address) refreshed since the last write of what
+    /// they are read from, or due to be, and that memory (from, to).
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -8662,8 +8660,13 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
-    /// Whether `ahead` covers every refresh of `runs` so far.
+    /// Whether `ahead` covers every refresh of `runs` so far, but for the
+    /// copies (by address) in `behind`: title memory they hold was written
+    /// since ([`Batch::title_written_at`]).
     all_ahead: bool,
+    behind: Vec<usize>,
+    /// Room for [`Batch::title_written_at`].
+    places: Vec<(usize, usize)>,
     /// Last hit in `ahead`: `(key, from, to)`.
     last_ahead: (usize, usize, usize),
     /// `ahead` holds everything the submission refreshes
@@ -8886,6 +8889,20 @@ mod written_spans_tests {
     }
 }
 
+/// Whether a step that writes a known range of title memory, one of the
+/// title's buffer copies, has only what reads those bytes done before it and
+/// checked again behind it (`VICTORY_NARROW_WRITES=0`: everything, as with a
+/// step that may write anywhere).
+///
+/// What a submission uses is brought up to date in front of its steps
+/// ([`refresh_front`]). Behind each buffer copy all that the lists after it
+/// use was looked at once more, in 13 flushes a frame and with the textures
+/// read and hashed again: 8% of the submitting thread (run hall1), for copies
+/// of a few KB each that next to nothing else of the submission reads.
+fn narrow_writes() -> bool {
+    crate::toggled!("VICTORY_NARROW_WRITES")
+}
+
 /// Whether the fills of a submission's upload memory are done together on
 /// several threads (`VICTORY_WIDE_FILLS=0`: one after the other, where the
 /// lists name them).
@@ -8934,6 +8951,7 @@ impl Batch {
         self.fills.clear();
         self.ahead.clear();
         self.all_ahead = false;
+        self.behind.clear();
         self.last_ahead = (0, 0, 0);
         self.front = false;
         self.spans.clear();
@@ -9028,7 +9046,7 @@ impl Batch {
                         self.front_given[at] = part;
                     }
                     Step::Texture(staging) if wide_tex => {
-                        if self.texture_due(staging) {
+                        if self.texture_due(staging, staging.memory()) {
                             self.front_due.push(staging.clone());
                         }
                     }
@@ -9058,11 +9076,11 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        if self.all_ahead || len == 0 {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if len == 0 || self.all_ahead && !self.behind.contains(&key) {
             return;
         }
         let end = address + len;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.last_ahead.0 == key && key != 0 && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
             return;
         }
@@ -9135,20 +9153,71 @@ impl Batch {
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
     }
 
-    /// Whether `staging` is still to be refreshed in this submission (and
-    /// notes it refreshed).
-    fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+    /// Whether `staging`, read from `memory` (address, bytes), is still to be
+    /// refreshed in this submission (and notes it refreshed).
+    fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
+        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize, (at, at + len)).is_none()
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// Before a step that may write title memory anywhere: pending refreshes
+    /// are done first, and everything is checked again after it.
     fn title_written(&mut self) {
+        self.fill();
         self.flush();
         self.ahead.clear();
         self.all_ahead = false;
+        self.behind.clear();
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
+    }
+
+    /// Before a step that writes `[at, at + len)` of title memory alone
+    /// ([`narrow_writes`]): of what is pending, what reads any of those bytes
+    /// is done first, there and where the title shows the same pages at
+    /// another address, and only that is checked again after it.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !narrow_writes() {
+            self.title_written();
+            return;
+        }
+        let mut places = std::mem::take(&mut self.places);
+        places.clear();
+        places.push((at, at + len));
+        places.extend(crate::alias::shown(at, at + len).into_iter().map(|(_, there, n)| (there, there + n)));
+        let written = |from: usize, to: usize| places.iter().any(|&(a, b)| from < b && a < to);
+        if self.fills.iter().any(|&(_, src, n)| written(src, src + n)) {
+            self.fill();
+        }
+        let reads = |staging: &std::sync::Arc<crate::texture::Staging>| {
+            let (from, n) = staging.memory();
+            written(from, from + n)
+        };
+        if self.due.iter().any(reads) {
+            self.refresh_textures();
+        }
+        self.textures.retain(|_, &mut (from, to)| !written(from, to));
+        if self.refreshes.iter().any(|r| written(r.1, r.2)) {
+            let (now, later) = std::mem::take(&mut self.refreshes).into_iter().partition(|r| written(r.1, r.2));
+            self.refreshes = now;
+            self.flush_copies();
+            self.refreshes = later;
+            self.index = self.refreshes.iter().enumerate().map(|(i, r)| (std::sync::Arc::as_ptr(&r.0) as usize, i)).collect();
+        }
+        // So many, and the table says it as fast.
+        const FEW: usize = 24;
+        let (all, behind) = (self.all_ahead, &mut self.behind);
+        self.ahead.retain(|&copy, &mut (from, to)| {
+            let over = written(from, to);
+            if over && all {
+                behind.push(copy);
+            }
+            !over
+        });
+        self.last_ahead = (0, 0, 0);
+        if self.all_ahead && self.behind.len() > FEW {
+            self.all_ahead = false;
+        }
+        self.places = places;
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -9319,6 +9388,11 @@ impl Batch {
 
     fn flush(&mut self) {
         self.refresh_textures();
+        self.flush_copies();
+    }
+
+    /// The copies' refreshes pending are done.
+    fn flush_copies(&mut self) {
         self.index.clear();
         if self.refreshes.is_empty() {
             return;
@@ -11723,11 +11797,12 @@ mod refresh_tests {
         }
     }
 
+    /// One submission at a time, as they are.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
@@ -11803,6 +11878,167 @@ mod refresh_tests {
                 assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
             }
         }
+    }
+
+    /// Refreshes and copies of title memory in any order, as the lists of a
+    /// submission name them, with everything brought up to date in front of
+    /// them ([`Batch::refresh_front`]) and only what a copy wrote looked at
+    /// again behind it ([`Batch::title_written_at`]): a byte of a copy's is what
+    /// title memory held at the step that asked for it, or, if a later step
+    /// wrote it and the copy was asked for again, what was written. Title
+    /// memory of both kinds, and some the title shows at two addresses.
+    #[test]
+    fn refreshes_between_title_copies_hold_title_memory() {
+        use std::collections::HashMap;
+        // One at a time, as submissions are.
+        let mut random = Random(0x55AA_1234_5678_9ABD);
+        const LEN: usize = 9 * PAGE;
+        let rounds: usize = std::env::var("VICTORY_TEST_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(250);
+        let twice = shown_twice(LEN);
+        // (Where the other address of a region's bytes is, if there is one.)
+        let regions = [(title(LEN, false), None), (title(LEN, true), None), (twice[0], Some(twice[1])), (twice[1], Some(twice[0]))];
+        let mut copies: Vec<(Arc<Shadow>, usize, usize, usize, usize)> = Vec::new();
+        for (r, &(region, _)) in regions.iter().enumerate() {
+            for (from, to) in [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 7 * PAGE + 10), (6 * PAGE, 6 * PAGE + 300), (PAGE, 3 * PAGE)] {
+                let data = memory(to - from);
+                copies.push((Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data as usize, region + from, to - from, r));
+            }
+        }
+        // SAFETY (all blocks): title memory and copies of the test's own,
+        // written by this thread and, in the batch's refreshes, by the threads
+        // that refresh, which are done when those return.
+        let bytes = |at: usize, len: usize| unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        let mut narrow = 0;
+        for round in 0..rounds {
+            for _ in 0..random.below(6) {
+                let at = regions[random.below(4)].0 + random.below(LEN - 64);
+                for i in 0..1 + random.below(60) {
+                    unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+                }
+            }
+            enum Step {
+                Refresh(usize, usize, usize),
+                Copy(usize, usize, usize),
+                Anywhere(usize),
+            }
+            let mut steps = Vec::new();
+            for _ in 0..4 + random.below(30) {
+                steps.push(match random.below(8) {
+                    0 | 1 => {
+                        let most = if random.below(3) == 0 { 2 * PAGE } else { 300 };
+                        let len = 1 + random.below(most);
+                        let (a, b) = (regions[random.below(4)].0, regions[random.below(4)].0);
+                        Step::Copy(a + random.below(LEN - len), b + random.below(LEN - len), len)
+                    }
+                    2 if random.below(6) == 0 => Step::Anywhere(regions[random.below(4)].0 + random.below(LEN - 64)),
+                    _ => {
+                        let copy = random.below(copies.len());
+                        let (_, _, start, len, _) = copies[copy];
+                        let from = if random.below(2) == 0 { 0 } else { random.below(len) };
+                        let n = if random.below(2) == 0 { len - from } else { 1 + random.below(len - from) };
+                        Step::Refresh(copy, start + from, n)
+                    }
+                });
+            }
+            // As `Batch::copy_spans` gathers them, for lists that write nothing.
+            let mut batch = Batch::reused();
+            for step in &steps {
+                if let &Step::Refresh(copy, at, n) = step {
+                    let shadow = &copies[copy].0;
+                    let i = *batch.spans_at.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                        batch.spans.push((shadow.clone(), usize::MAX, 0));
+                        batch.front_ranges.push((usize::MAX, 0));
+                        batch.spans.len() - 1
+                    });
+                    let span = &mut batch.spans[i];
+                    (span.1, span.2) = (span.1.min(at), span.2.max(at + n));
+                    batch.front_ranges[i] = (span.1, span.2);
+                }
+            }
+            batch.front_ready = true;
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let asked: Vec<(usize, usize)> = batch.spans.iter().filter(|s| !s.0.unwatched()).map(|s| (s.1, s.2)).collect();
+            crate::watch::ask_once(&asked);
+            batch.refresh_front(&[], &[]);
+            // Per copy: the bytes as they were at the last step that asked for
+            // them; whether one did; whether they were written since.
+            let mut model: HashMap<usize, (Vec<u8>, Vec<bool>, Vec<bool>)> = HashMap::new();
+            let mut last_asked: HashMap<usize, usize> = HashMap::new();
+            let mut last_written: HashMap<usize, Vec<u32>> = HashMap::new();
+            for (n, step) in steps.iter().enumerate() {
+                let mut wrote = |at: usize, len: usize| {
+                    for (k, &(_, _, start, size, r)) in copies.iter().enumerate() {
+                        let (region, other) = regions[r];
+                        for place in [Some(at), other.filter(|o| (*o..*o + LEN).contains(&at)).map(|o| region + (at - o))].into_iter().flatten() {
+                            let (a, b) = (place.max(start), (place + len).min(start + size));
+                            if a < b {
+                                if let Some(m) = model.get_mut(&k) {
+                                    m.2[a - start..b - start].fill(true);
+                                }
+                                last_written.entry(k).or_insert_with(|| vec![0; size])[a - start..b - start].fill(n as u32 + 1);
+                            }
+                        }
+                    }
+                };
+                match *step {
+                    Step::Refresh(copy, at, len) => {
+                        let (shadow, _, start, size, _) = &copies[copy];
+                        batch.add(shadow, at, len);
+                        let m = model.entry(copy).or_insert_with(|| (vec![0; *size], vec![false; *size], vec![false; *size]));
+                        let range = at - start..at - start + len;
+                        m.0[range.clone()].copy_from_slice(bytes(at, len));
+                        m.1[range.clone()].fill(true);
+                        m.2[range].fill(false);
+                        last_asked.insert(copy, n);
+                    }
+                    Step::Copy(dst, src, len) => {
+                        batch.title_written_at(dst, len);
+                        narrow += batch.ahead.len();
+                        super::copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                        crate::watch::wrote(dst, len);
+                        wrote(dst, len);
+                    }
+                    Step::Anywhere(at) => {
+                        batch.title_written();
+                        for i in 0..40 {
+                            unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+                        }
+                        crate::watch::ask_once_end();
+                        wrote(at, 40);
+                    }
+                }
+            }
+            batch.flush();
+            crate::watch::ask_once_end();
+            batch.give_back();
+            drop(_one);
+            for (&copy, (was, asked, written)) in &model {
+                let (_, data, start, size, _) = copies[copy];
+                let (held, now) = (bytes(data, size), bytes(start, size));
+                let last = last_asked[&copy] as u32 + 1;
+                for i in (0..size).filter(|&i| asked[i]) {
+                    let right = if !written[i] {
+                        held[i] == now[i] && held[i] == was[i]
+                    } else if last_written[&copy][i] > last || last_written[&copy][i] == 0 {
+                        // Not asked for again behind the write.
+                        held[i] == was[i] || last_written[&copy].iter().any(|&w| w != 0 && w < last)
+                    } else {
+                        true
+                    };
+                    assert!(
+                        right,
+                        "round {round}: byte {i:#x} of the copy of {start:#x}+{size:#x} is {}, was {} when asked for (step {last}) and is {} \
+                         in title memory (written behind that: {}, by step {})",
+                        held[i],
+                        was[i],
+                        now[i],
+                        written[i],
+                        last_written.get(&copy).map_or(0, |w| w[i])
+                    );
+                }
+            }
+        }
+        assert!(!super::narrow_writes() || narrow > 0, "nothing was ever left alone");
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it
@@ -12545,33 +12781,53 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     use super::Batch;
     use std::sync::Arc;
 
+    /// Title memory the textures are read from.
+    const HERE: (usize, usize) = (0x10_0000, 0x1_0000);
+
     #[test]
     fn a_texture_is_checked_once_per_submission() {
         let mut batch = Batch::default();
         let (a, b) = (Arc::new([0u8; 16]), Arc::new([0u8; 16]));
         // The first list sampling each texture checks it ...
-        assert!(batch.texture_due(&a));
-        assert!(batch.texture_due(&b));
+        assert!(batch.texture_due(&a, HERE));
+        assert!(batch.texture_due(&b, HERE));
         // ... later lists of the same submission do not.
-        assert!(!batch.texture_due(&a));
-        assert!(!batch.texture_due(&a.clone()));
-        assert!(!batch.texture_due(&b));
+        assert!(!batch.texture_due(&a, HERE));
+        assert!(!batch.texture_due(&a.clone(), HERE));
+        assert!(!batch.texture_due(&b, HERE));
     }
 
     #[test]
     fn title_writes_make_textures_due_again() {
         let mut batch = Batch::default();
         let a = Arc::new(1u32);
-        assert!(batch.texture_due(&a));
-        assert!(!batch.texture_due(&a));
+        assert!(batch.texture_due(&a, HERE));
+        assert!(!batch.texture_due(&a, HERE));
         // A copy into title memory or work that may write it may have
         // changed the texture's memory.
         batch.title_written();
-        assert!(batch.texture_due(&a));
-        assert!(!batch.texture_due(&a));
+        assert!(batch.texture_due(&a, HERE));
+        assert!(!batch.texture_due(&a, HERE));
         // A fresh submission starts over.
         let mut next = Batch::default();
-        assert!(next.texture_due(&a));
+        assert!(next.texture_due(&a, HERE));
+    }
+
+    #[test]
+    fn a_title_write_elsewhere_leaves_textures_alone() {
+        let mut batch = Batch::default();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        let there = (HERE.0 + HERE.1, 0x1000);
+        assert!(batch.texture_due(&a, HERE));
+        assert!(batch.texture_due(&b, there));
+        batch.title_written_at(there.0 + 0x800, 4);
+        assert!(!batch.texture_due(&a, HERE));
+        assert!(batch.texture_due(&b, there));
+        // The bytes next to them.
+        batch.title_written_at(HERE.0 - 16, 16);
+        batch.title_written_at(there.0 + there.1, 16);
+        assert!(!batch.texture_due(&a, HERE));
+        assert!(!batch.texture_due(&b, there));
     }
 
     /// The hashing a submission does for textures in physical-page memory,
@@ -12593,7 +12849,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             let started = std::time::Instant::now();
             for _ in 0..LISTS {
                 for t in &textures {
-                    if !dedupe || batch.texture_due(t) {
+                    if !dedupe || batch.texture_due(t, HERE) {
                         std::hint::black_box(blake3::hash(t));
                         hashed += 1;
                     }
