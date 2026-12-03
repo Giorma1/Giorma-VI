@@ -61,7 +61,8 @@ pub(crate) enum K {
     /// The big copies that the frame's first submission refreshes are refreshed in front of its submissions 2 to this one too.
     Again,
     /// What shaders write through one copy and other copies hold too (`crate::alias`): 1 counted, 2 a submission that asks for such
-    /// bytes at another address waits for the writer, 3 at the same address too.
+    /// bytes at another address waits for the writer, 3 at the same address too. 4: the card puts them into the other copy behind the writer's
+    /// lists, as without knobs.
     Alias,
 }
 

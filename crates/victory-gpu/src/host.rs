@@ -6550,8 +6550,8 @@ impl Host {
         stage.next("submit: refreshes ahead of writes");
         if late {
             knob_wait(4, &batch.spans);
-            if crate::knobs::on() && crate::knobs::get(crate::knobs::K::Alias) != 0 {
-                let how = crate::knobs::get(crate::knobs::K::Alias);
+            let how = if crate::knobs::on() { crate::knobs::get(crate::knobs::K::Alias) } else { 0 };
+            if matches!(how, 1..=3) {
                 let until = crate::alias::awaited(&batch.spans, FINISHED.load(Ordering::Acquire), how <= 2);
                 if how >= 2 && until > FINISHED.load(Ordering::Acquire) {
                     let began = std::time::Instant::now();
@@ -6630,7 +6630,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = std::mem::take(&mut batch.declared);
-        if late && crate::knobs::on() && crate::knobs::get(crate::knobs::K::Alias) != 0 {
+        if late && crate::knobs::on() && matches!(crate::knobs::get(crate::knobs::K::Alias), 1..=3) {
             let all = crate::picked::with(declared.clone(), &picked.written);
             crate::alias::sent(this_submission, FINISHED.load(Ordering::Acquire), &all);
             if dumped {
