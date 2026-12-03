@@ -2653,6 +2653,11 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// What its lists write in copies whose bytes others hold at other
+    /// addresses, and the list that puts it into those, run behind them
+    /// ([`crate::alias`]).
+    echoed: Vec<crate::alias::Pair>,
+    echo: Option<ID3D12CommandList>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -5028,7 +5033,13 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        echoed: Vec<crate::alias::Pair>,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5196,6 +5207,8 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            echoed: Vec::new(),
+            echo: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -5293,8 +5306,47 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
+        if !echoed.is_empty()
+            && let Some(prelude) = work.sync.pop().or_else(|| self.make_prelude())
+        {
+            match self.echo_list(&prelude, &echoed) {
+                Ok(list) => (plan.echo, plan.echoed) = (Some(list), echoed),
+                Err(e) => fail(format_args!("what shaders write could not be put into the other copies of the same memory ({e})")),
+            }
+            plan.lists.push((false, prelude));
+        }
         work.out += 1;
         Some(plan)
+    }
+
+    /// The list that copies what is in one copy of `pairs` into the other, on
+    /// the card, run by a call of its own behind what wrote it.
+    fn echo_list(&self, (allocator, list): &Prelude, pairs: &[crate::alias::Pair]) -> windows::core::Result<ID3D12CommandList> {
+        // SAFETY: the list's last run finished (it ran for a submission that
+        // landed, and came back after that); live buffers, held by the plan,
+        // and the ranges lie in them.
+        unsafe {
+            allocator.Reset()?;
+            list.Reset(allocator, None)?;
+            // The first use takes a buffer out of the common state by itself.
+            let mut states: ByCopy<D3D12_RESOURCE_STATES> = ByCopy::default();
+            for p in pairs {
+                let mut barriers = Vec::new();
+                for (shadow, state) in [(&p.from, D3D12_RESOURCE_STATE_COPY_SOURCE), (&p.to, D3D12_RESOURCE_STATE_COPY_DEST)] {
+                    let before = states.insert(shadow.buffer.as_raw() as usize, state);
+                    if let Some(before) = before.filter(|before| *before != state) {
+                        barriers.push(transition(&shadow.buffer, before, state));
+                    }
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                }
+                let (from, to) = (p.here as u64 - p.from.span().0, p.there as u64 - p.to.span().0);
+                list.CopyBufferRegion(&p.to.buffer, to, &p.from.buffer, from, p.len as u64);
+            }
+            list.Close()?;
+            list.cast()
+        }
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
@@ -5577,6 +5629,7 @@ impl Host {
             let titles: Vec<(usize, usize)> =
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
             let jobs = land::jobs(&titles);
+            let mirrors = crate::alias::mirrors(plans.iter().flat_map(|p| &p.0.echoed));
             let put = std::sync::atomic::AtomicU64::new(0);
             land::each(jobs.len(), &|j| {
                 let working = std::time::Instant::now();
@@ -5593,7 +5646,11 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    let also = mirrors.get(&(std::sync::Arc::as_ptr(&run[0].0) as usize)).map_or(&[][..], |m| m);
+                    // SAFETY: the mapping of the fetched bytes, `total` of
+                    // them; the copy into it has run, and the next waits
+                    // for this call.
+                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, also, &mut notes) }, Ordering::Relaxed);
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -6580,7 +6637,15 @@ impl Host {
                 crate::alias::dump(this_submission, IN_FRAME.load(Ordering::Relaxed), &all);
             }
         }
-        let card = self.card_before(&declared, &picked, flown);
+        // The copies of what they write that the title shows at another
+        // address: written by the same submission, behind its lists.
+        let echoed = if flown && crate::alias::on() {
+            crate::alias::echoes(&crate::picked::with(declared.clone(), &picked.written))
+        } else {
+            Vec::new()
+        };
+        let card = self.card_before(&declared, &picked, flown, echoed);
+        let echoed = card.as_ref().map_or_else(Vec::new, |card| crate::alias::declare(&card.echoed));
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -6639,6 +6704,9 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
+                if let Some(echo) = card.as_ref().and_then(|card| card.echo.clone()) {
+                    self.queue.ExecuteCommandLists(&[Some(echo)]);
+                }
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
@@ -6651,7 +6719,8 @@ impl Host {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
             split.part(5);
-            let back = crate::picked::with(declared, &picked.written);
+            let mut back = crate::picked::with(declared, &picked.written);
+            back.extend(echoed);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
@@ -12338,7 +12407,7 @@ mod refresh_tests {
                         crate::land::each(parts.len(), &|i| {
                             let mut notes = crate::land::Notes::default();
                             // SAFETY: the bytes of `now`; each piece once.
-                            unsafe { c.shadow.land_card(parts[i], after, &mut notes) };
+                            unsafe { c.shadow.land_card(parts[i], after, &[], &mut notes) };
                             notes.flush();
                         });
                         for &(from, to) in &ranges {
@@ -12641,7 +12710,7 @@ mod refresh_tests {
                             pieces.iter().map(|p| (p * PAGE + 8, (p + 1) * PAGE - 8, now.as_ptr() as usize)).collect();
                         let mut notes = crate::land::Notes::default();
                         // SAFETY: the bytes of `now`; nothing else lands here.
-                        unsafe { lands.land_card(&pieces, 0, &mut notes) };
+                        unsafe { lands.land_card(&pieces, 0, &[], &mut notes) };
                         notes.flush();
                     }
                     started.elapsed().as_secs_f64() * 1e3

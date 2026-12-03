@@ -48,31 +48,53 @@ pub(crate) fn shown(from: usize, to: usize) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// What a submission's shaders may write of a copy, and where another holds the same bytes: the copy, the address in it, the other
-/// copy, the address in that one, bytes.
-pub(crate) type Pair = (Arc<Shadow>, usize, Arc<Shadow>, usize, usize);
+/// Whether what a submission's shaders write goes into the copies of the same bytes at other addresses too, on the card behind its
+/// lists (`VICTORY_ALIAS=0`: not before it has landed, as it was).
+pub(crate) fn on() -> bool {
+    if crate::knobs::on() {
+        return crate::knobs::get(crate::knobs::K::Alias) >= 4 && crate::shadow::relay() && crate::land::on();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::shadow::relay() && crate::land::on() && std::env::var_os("VICTORY_ALIAS").is_none_or(|v| v != "0"))
+}
 
-/// The [`Pair`]s of `declared` (per copy, the ranges as from and to).
-pub(crate) fn pairs(declared: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<Pair> {
+/// What a submission's shaders may write of `from`, from title address `here` on, and where `to` holds the same bytes: `len` of them.
+#[derive(Clone)]
+pub(crate) struct Pair {
+    pub(crate) from: Arc<Shadow>,
+    pub(crate) here: usize,
+    pub(crate) to: Arc<Shadow>,
+    pub(crate) there: usize,
+    pub(crate) len: usize,
+}
+
+/// Per copy, ranges of it as title addresses (from, to).
+type Declared = (Arc<Shadow>, Vec<(usize, usize)>);
+
+fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The [`Pair`]s of `declared`; with `same` also the copies that hold the same addresses.
+pub(crate) fn pairs(declared: &[Declared], same: bool) -> Vec<Pair> {
     let mut out: Vec<Pair> = Vec::new();
     for (shadow, ranges) in declared {
-        let mut ranges = ranges.clone();
-        ranges.sort_unstable();
-        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-        for (a, b) in ranges {
-            match joined.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => joined.push((a, b)),
-            }
-        }
         let (start, len) = shadow.span();
-        for (a, b) in joined {
+        for (a, b) in joined(ranges.clone()) {
             let (a, b) = (a.max(start as usize), b.min((start + len) as usize));
             if a >= b {
                 continue;
             }
-            let here = std::iter::once((a, a, b - a));
-            for (at, there, n) in here.chain(shown(a, b)) {
+            let here = same.then_some((a, a, b - a));
+            for (at, there, n) in here.into_iter().chain(shown(a, b)) {
                 for other in crate::shadow::holding(there, there + n) {
                     if Arc::ptr_eq(&other, shadow) || other.in_place() {
                         continue;
@@ -80,7 +102,7 @@ pub(crate) fn pairs(declared: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<Pair
                     let (s, l) = other.span();
                     let (lo, hi) = (there.max(s as usize), (there + n).min((s + l) as usize));
                     if lo < hi {
-                        out.push((shadow.clone(), at + (lo - there), other, lo, hi - lo));
+                        out.push(Pair { from: shadow.clone(), here: at + (lo - there), to: other, there: lo, len: hi - lo });
                     }
                 }
             }
@@ -89,18 +111,101 @@ pub(crate) fn pairs(declared: &[(Arc<Shadow>, Vec<(usize, usize)>)]) -> Vec<Pair
     out
 }
 
+/// The pairs of `declared` that the card can put into the other copy behind the submission's lists: both in its memory, and the other
+/// not written by these lists itself. Of the rest: how many, and their bytes.
+pub(crate) fn echoes(declared: &[Declared]) -> Vec<Pair> {
+    let began = std::time::Instant::now();
+    let mut out = pairs(declared, false);
+    let own: std::collections::HashMap<usize, Vec<(usize, usize)>> =
+        declared.iter().map(|(shadow, ranges)| (Arc::as_ptr(shadow) as usize, joined(ranges.clone()))).collect();
+    STATS[1].fetch_add(out.len() as u64, Relaxed);
+    out.retain(|p| {
+        let kind = p.from.carded() && p.to.carded();
+        let apart = own
+            .get(&(Arc::as_ptr(&p.to) as usize))
+            .is_none_or(|ranges| !ranges.iter().any(|&(a, b)| a < p.there + p.len && b > p.there));
+        if !kind {
+            STATS[5].fetch_add(1, Relaxed);
+            STATS[6].fetch_add(p.len as u64, Relaxed);
+        } else if !apart {
+            STATS[7].fetch_add(1, Relaxed);
+        }
+        kind && apart
+    });
+    STATS[2].fetch_add(out.iter().map(|p| p.len as u64).sum(), Relaxed);
+    STATS[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    out
+}
+
+/// The submission being prepared writes the other copies of `pairs` too: refreshes leave those ranges alone until it has landed.
+/// Returns them, for its flight.
+pub(crate) fn declare(pairs: &[Pair]) -> Vec<Declared> {
+    let mut by: Vec<Declared> = Vec::new();
+    for p in pairs {
+        let range = (p.there, p.there + p.len);
+        match by.iter_mut().find(|(shadow, _)| Arc::ptr_eq(shadow, &p.to)) {
+            Some((_, ranges)) => ranges.push(range),
+            None => by.push((p.to.clone(), vec![range])),
+        }
+    }
+    for (shadow, ranges) in &mut by {
+        *ranges = joined(std::mem::take(ranges));
+        for &(a, b) in ranges.iter() {
+            shadow.writing(a, b - a);
+        }
+    }
+    by
+}
+
+/// Where a landing through one copy also goes: the bytes `here` (title addresses, from and to) of it are the other's from `there` on.
+pub(crate) struct Mirror<'a> {
+    here: (usize, usize),
+    to: &'a Shadow,
+    there: usize,
+}
+
+impl Mirror<'_> {
+    /// What of `[from, to)` it holds: the address, the other copy, the address there, bytes.
+    pub(crate) fn part(&self, from: usize, to: usize) -> Option<(usize, &Shadow, usize, usize)> {
+        let (a, b) = (from.max(self.here.0), to.min(self.here.1));
+        (a < b).then(|| (a, self.to, self.there + (a - self.here.0), b - a))
+    }
+}
+
+/// By the copy (its address) landed through, where else that goes, for the flights of `pairs`.
+pub(crate) fn mirrors<'a>(pairs: impl Iterator<Item = &'a Pair>) -> std::collections::HashMap<usize, Vec<Mirror<'a>>> {
+    let mut all: Vec<&Pair> = pairs.collect();
+    all.sort_by_key(|p| (Arc::as_ptr(&p.from) as usize, Arc::as_ptr(&p.to) as usize, p.there.wrapping_sub(p.here), p.here));
+    let mut out: std::collections::HashMap<usize, Vec<Mirror<'a>>> = std::collections::HashMap::new();
+    for p in all {
+        let list = out.entry(Arc::as_ptr(&p.from) as usize).or_default();
+        // (Two flights that declared the same, or ranges that touch.)
+        if let Some(last) = list.last_mut()
+            && std::ptr::eq(last.to, &*p.to)
+            && p.there.wrapping_sub(p.here) == last.there.wrapping_sub(last.here.0)
+            && p.here <= last.here.1
+        {
+            last.here.1 = last.here.1.max(p.here + p.len);
+            continue;
+        }
+        list.push(Mirror { here: (p.here, p.here + p.len), to: &p.to, there: p.there });
+    }
+    out
+}
+
 /// Test aid ([`crate::knobs`], `alias`): what is in the air, as [`Pair`]s with the submission's number.
 static AIR: Mutex<Vec<(u64, Pair)>> = Mutex::new(Vec::new());
-/// Since the last line: microseconds spent finding pairs, pairs, their bytes, refreshes that would have to wait, their bytes.
-static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Since the last line: microseconds spent finding pairs, pairs, the bytes of those put into the other copy, refreshes that would have
+/// to wait for a flight, their bytes; pairs of which a copy is not in the card's memory, their bytes; pairs whose other copy the same
+/// submission writes itself.
+static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Submission `number` goes to the card.
-pub(crate) fn sent(number: u64, finished: u64, declared: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
+pub(crate) fn sent(number: u64, finished: u64, declared: &[Declared]) {
     let began = std::time::Instant::now();
-    let found = pairs(declared);
+    let found = pairs(declared, true);
     STATS[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[1].fetch_add(found.len() as u64, Relaxed);
-    STATS[2].fetch_add(found.iter().map(|p| p.4 as u64).sum(), Relaxed);
     let mut air = AIR.lock().unwrap_or_else(|e| e.into_inner());
     air.retain(|a| a.0 > finished);
     air.extend(found.into_iter().map(|p| (number, p)));
@@ -112,13 +217,13 @@ pub(crate) fn awaited(spans: &[(Arc<Shadow>, usize, usize)], finished: u64, show
     let air = AIR.lock().unwrap_or_else(|e| e.into_inner());
     let by: std::collections::HashMap<usize, (usize, usize)> = spans.iter().map(|(s, a, b)| (Arc::as_ptr(s) as usize, (*a, *b))).collect();
     let mut last = 0;
-    for (number, (_, here, other, at, len)) in air.iter() {
-        if *number <= finished || shown_only && here == at {
+    for (number, p) in air.iter() {
+        if *number <= finished || shown_only && p.here == p.there {
             continue;
         }
-        if by.get(&(Arc::as_ptr(other) as usize)).is_some_and(|&(a, b)| *at < b && *at + *len > a) {
+        if by.get(&(Arc::as_ptr(&p.to) as usize)).is_some_and(|&(a, b)| p.there < b && p.there + p.len > a) {
             STATS[3].fetch_add(1, Relaxed);
-            STATS[4].fetch_add(*len as u64, Relaxed);
+            STATS[4].fetch_add(p.len as u64, Relaxed);
             last = last.max(*number);
         }
     }
@@ -131,12 +236,12 @@ fn kind(shadow: &Shadow) -> String {
 }
 
 /// Test aid: the pairs of a submission, one line for each two copies.
-pub(crate) fn dump(number: u64, in_frame: u64, declared: &[(Arc<Shadow>, Vec<(usize, usize)>)]) {
+pub(crate) fn dump(number: u64, in_frame: u64, declared: &[Declared]) {
     let mut by: std::collections::BTreeMap<(String, String, bool), (usize, usize, usize, usize)> = std::collections::BTreeMap::new();
-    for (shadow, here, other, at, len) in pairs(declared) {
-        let e = by.entry((kind(&shadow), kind(&other), here == at)).or_insert((0, 0, here, at));
+    for p in pairs(declared, true) {
+        let e = by.entry((kind(&p.from), kind(&p.to), p.here == p.there)).or_insert((0, 0, p.here, p.there));
         e.0 += 1;
-        e.1 += len;
+        e.1 += p.len;
     }
     let mut all: Vec<_> = by.into_iter().collect();
     all.sort_by_key(|e| std::cmp::Reverse(e.1.1));
@@ -154,13 +259,17 @@ pub(crate) fn line() {
     let s = STATS.each_ref().map(|s| s.swap(0, Relaxed));
     if s[1] > 0 {
         tracing::info!(
-            "alias, in ten seconds: {} pairs of copies of the same bytes in what shaders write ({} MB), found in {} ms; {} times a later \
-             submission asked for such bytes with the writer in the air ({} MB)",
+            "alias, in ten seconds: {} pairs of copies of the same bytes in what shaders write, found in {} ms; put into the other copy {} MB; \
+             {} times a later submission asked for such bytes with the writer in the air ({} MB); {} pairs with a copy in the PC's memory \
+             ({} KB), {} whose other copy the same submission writes",
             s[1],
-            s[2] >> 20,
             s[0] / 1000,
+            s[2] >> 20,
             s[3],
-            s[4] >> 20
+            s[4] >> 20,
+            s[5],
+            s[6] >> 10,
+            s[7]
         );
     }
 }

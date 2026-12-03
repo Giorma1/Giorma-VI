@@ -488,6 +488,10 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// Of those, what the copy of the same bytes at another address was given
+    /// as well ([`crate::alias`]): the block, the copy it was landed through,
+    /// the block there, the other copy (both held until the flush).
+    mirrored: Vec<(usize, *const crate::shadow::Shadow, usize, *const crate::shadow::Shadow)>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -519,13 +523,19 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
+    /// All that landed of the block of `here` through `through` went into `other`, which shows its bytes from `there` on.
+    pub(crate) fn mirrored(&mut self, here: usize, through: &crate::shadow::Shadow, there: usize, other: &crate::shadow::Shadow) {
+        self.mirrored.push((here / BLOCK, through, there / BLOCK, other));
+    }
+
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
+            self.mirrored.clear();
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+        let (now, blocks, others) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
             for (block, before) in blocks {
@@ -539,10 +549,26 @@ impl Notes {
                     TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
                 }
             }
+            // The same of the copies at other addresses: if everything that
+            // landed at the block there went into them.
+            for &(_, _, there, other) in &self.mirrored {
+                let mut all = others.iter().filter(|o| o.1 == there);
+                let given = |here: usize| {
+                    self.landed.iter().filter(|l| l.0 == here).all(|l| !l.1.is_null() && self.mirrored.contains(&(here, l.1, there, other)))
+                };
+                let before = all.clone().map(|o| o.2).min();
+                if let Some(before) = before
+                    && all.all(|o| given(o.0))
+                {
+                    // SAFETY: as above.
+                    unsafe { &*other }.landed(there, before, now);
+                }
+            }
         }
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
+        self.mirrored.clear();
         spent(stat::NOTES, noting);
     }
 }

@@ -5640,10 +5640,21 @@ impl Shadow {
     /// from `dirty` to `sent`, with a later number, and grow only by
     /// [`Shadow::merge_under_writes`], which the lock held here keeps out.
     ///
+    /// `also`: the copies of the same bytes at other addresses that the card
+    /// put these flights' writes into ([`crate::alias`]), in order. They are
+    /// given them on the CPU's side here, under the same lock: what differs
+    /// between that and title memory is the title's.
+    ///
     /// # Safety
     /// The third of each piece is the address of its bytes, which stay as
     /// they are during the call.
-    pub(crate) unsafe fn land_card(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes) -> u64 {
+    pub(crate) unsafe fn land_card(
+        &self,
+        pieces: &[(usize, usize, usize)],
+        fetched_after: u64,
+        also: &[crate::alias::Mirror<'_>],
+        notes: &mut crate::land::Notes,
+    ) -> u64 {
         let Some(card) = self.card.get() else {
             return 0;
         };
@@ -5672,20 +5683,73 @@ impl Shadow {
             }
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let (title, end) = (self.start as usize + lo, self.start as usize + hi);
+            let also = || also.iter().filter_map(|m| m.part(title, end));
+            let _theirs: Vec<_> = also().map(|(_, to, there, len)| to.merge_read(Self::merge_mask(there, there + len))).collect();
+            for (here, to, there, len) in also() {
+                for &(a, b) in &parts {
+                    let (a, b) = ((title + a).max(here), (title + b).min(here + len));
+                    if a < b {
+                        // SAFETY: the caller's; inside both copies (`Mirror`), the other one's bytes in a range declared
+                        // and not done with as well, under its lock.
+                        unsafe { to.alike(there + (a - here), (now + (a - title)) as *const u8, self.cpu().add(lo + (a - title)), b - a) };
+                    }
+                }
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.cpu().add(lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(title, now as *const u8, self.cpu().add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
+                for (here, to, there, len) in also() {
+                    to.note_landing(there - to.start as usize, there + len - to.start as usize);
+                    // All that landed of the block, if the other copy holds all of it or ends there.
+                    let (start, stop) = (to.start as usize, (to.start + to.len) as usize);
+                    if (here == title || there == start) && (here + len == end || there + len == stop) {
+                        notes.mirrored(title, self, there, to);
+                    }
+                }
             }
             put += merged;
         }
         put
+    }
+
+    /// Where the `len` bytes at `now` are not those at `held`, the copy's CPU
+    /// side from title address `at` on becomes `now`'s, by dwords as a landing
+    /// puts them ([`crate::safecopy::merge`]).
+    ///
+    /// # Safety
+    /// Both are there, and the bytes lie in the copy, where nothing else writes
+    /// them.
+    unsafe fn alike(&self, at: usize, now: *const u8, held: *const u8, len: usize) {
+        const STEP: usize = 256;
+        let mut i = 0;
+        while i < len {
+            let n = STEP.min(len - i);
+            // SAFETY: the caller's.
+            let (new, old, to) = unsafe {
+                (
+                    std::slice::from_raw_parts(now.add(i), n),
+                    std::slice::from_raw_parts(held.add(i), n),
+                    std::slice::from_raw_parts_mut(self.cpu().add(at + i - self.start as usize), n),
+                )
+            };
+            if new != old {
+                for ((new, old), to) in new.chunks(4).zip(old.chunks(4)).zip(to.chunks_mut(4)) {
+                    if new != old {
+                        to.copy_from_slice(new);
+                    }
+                }
+            }
+            i += n;
+        }
+        self.changed(at - self.start as usize, at + len - self.start as usize);
     }
 
     /// [`Shadow::relay_merge`] of a piece `[at, at + n)` (within one 64 KiB
@@ -5847,7 +5911,7 @@ mod land_tests {
                     pieces.iter().map(|&(lo, hi)| (lo, hi, now.as_ptr() as usize + lo)).collect();
                 let mut notes = crate::land::Notes::default();
                 // SAFETY: the fetched bytes are `now`'s.
-                unsafe { many.land_card(&addressed, after, &mut notes) };
+                unsafe { many.land_card(&addressed, after, &[], &mut notes) };
                 notes.flush();
                 assert!(bytes(a) == bytes(b), "title memory, round {round}");
                 assert!(bytes(one.cpu() as usize) == bytes(many.cpu() as usize), "the CPU's side, round {round}");
@@ -5911,7 +5975,7 @@ mod land_tests {
                     let mut notes = crate::land::Notes::default();
                     let (lo, hi) = (b * PIECE, (b + 1) * PIECE);
                     // SAFETY: the fetched bytes are `now`'s; each block once.
-                    unsafe { shadow.land_card(&[(lo, hi, at + lo)], 8, &mut notes) };
+                    unsafe { shadow.land_card(&[(lo, hi, at + lo)], 8, &[], &mut notes) };
                     notes.flush();
                 });
                 for i in (3..LEN / 4).step_by(4 * 53) {
@@ -6001,20 +6065,37 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Of [`BUFFERS`] those of [`LONG_FROM`] bytes and more, by the same key, with
+/// their ends: few, and of the others what holds a range begins close below it
+/// ([`holding`]). Taken while that map's lock is held.
+static LONG: std::sync::RwLock<BTreeMap<(u64, usize), u64>> = std::sync::RwLock::new(BTreeMap::new());
+
+const LONG_FROM: u64 = 1 << 20;
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    let mut long = LONG.write().unwrap_or_else(|e| e.into_inner());
+    if len >= LONG_FROM {
+        long.insert((start, resource), start + len);
+    } else {
+        long.remove(&(start, resource));
+    }
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if map.remove(&(start, resource)).is_some_and(|e| e.end - start >= LONG_FROM) {
+        LONG.write().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -6109,20 +6190,18 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-/// The longest title buffer that ever had a copy.
-static LONGEST: AtomicU64 = AtomicU64::new(0);
-
 /// Every copy there is of any of title memory `[from, to)`, whatever it is of.
 pub(crate) fn holding(from: usize, to: usize) -> Vec<Arc<Shadow>> {
     let (from, to) = (from as u64, to as u64);
     let mut out: Vec<Arc<Shadow>> = Vec::new();
-    let below = LONGEST.load(Ordering::Relaxed);
-    out.extend(
-        buffers_read()
-            .range((from.saturating_sub(below), 0)..(to, 0))
-            .filter(|(_, e)| e.end > from)
-            .filter_map(|(_, e)| e.shadow.clone()),
-    );
+    {
+        let map = buffers_read();
+        let near = map.range((from.saturating_sub(LONG_FROM), 0)..(to, 0));
+        out.extend(near.filter(|(_, e)| e.end > from).filter_map(|(_, e)| e.shadow.clone()));
+        let long = LONG.read().unwrap_or_else(|e| e.into_inner());
+        let far = long.range(..(from.saturating_sub(LONG_FROM), 0)).filter(|(_, end)| **end > from);
+        out.extend(far.filter_map(|(key, _)| map.get(key)?.shadow.clone()));
+    }
     out.extend(
         LOOSE
             .read()
@@ -6185,7 +6264,6 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
-        LONGEST.fetch_max(len, Ordering::Relaxed);
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
