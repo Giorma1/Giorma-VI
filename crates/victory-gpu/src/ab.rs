@@ -4,8 +4,9 @@
 //! n is on in the phases whose number has bit n, so that all combinations
 //! come one after another, again and again. Each phase's frame times are
 //! logged at its end (the frames of its first second left out). A switch
-//! named here does not go by its own variable any more. With an `e` behind the
-//! seconds one switch is on at a time, in their order, after a phase with none.
+//! named here does not go by its own variable any more. Switches with a `+`
+//! between them go on and off as one. With an `e` behind the seconds one switch is
+//! on at a time, in their order, after a phase with none.
 //! `VICTORY_AB_AFTER=<seconds>`: the first phase (none is on) is so much longer.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -65,9 +66,19 @@ pub(crate) fn names() -> &'static [String] {
     asked().map_or(&[], |a| &a.switches)
 }
 
+/// Which of `switches` is `switch`, or holds it ([`parts`]).
+fn place(switches: &[String], switch: &str) -> Option<u32> {
+    Some(switches.iter().position(|s| parts(s).any(|one| one == switch))? as u32)
+}
+
+/// The switches that go on and off with one of those named.
+fn parts(switch: &str) -> impl Iterator<Item = &str> {
+    switch.split('+')
+}
+
 /// The number of `switch` among those that change.
 pub(crate) fn bit(switch: &str) -> Option<u32> {
-    Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
+    place(&asked()?.switches, switch)
 }
 
 /// Whether the switch of that number is on now.
@@ -135,7 +146,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.frames.len(),
         p.draws as f64 / p.frames.len().max(1) as f64
     );
-    for (n, switch) in asked.switches.iter().enumerate() {
+    for (n, switch) in asked.switches.iter().enumerate().flat_map(|(n, s)| parts(s).map(move |one| (n, one))) {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
     BITS.store(will, Relaxed);
@@ -155,6 +166,9 @@ mod tests {
         let each = parse("5e,X:a|b,X:c").unwrap();
         assert_eq!((each.seconds, each.each, each.switches.len()), (5.0, true, 2));
         assert_eq!([0, 1, 2, 3, 4].map(|n| each.bits(n)), [0, 1, 2, 0, 1]);
+        let joined = parse("8,VICTORY_A+VICTORY_B,VICTORY_C").unwrap().switches;
+        let places = ["VICTORY_A", "VICTORY_B", "VICTORY_C", "VICTORY"].map(|s| place(&joined, s));
+        assert_eq!(places, [Some(0), Some(0), Some(1), None]);
         assert!(parse("10").is_none());
         assert!(parse("x,VICTORY_A").is_none());
         assert!(parse("0,VICTORY_A").is_none());
