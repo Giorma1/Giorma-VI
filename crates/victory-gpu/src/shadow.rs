@@ -3492,26 +3492,8 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        windows_went(&idle);
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
-    };
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let gone = take_windows(|s| crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES));
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -3527,6 +3509,27 @@ pub(crate) fn let_go_idle() {
     }
     #[cfg(windows)]
     window_evict(crate::host::ram_idle_ms(crate::host::available_physical_ram()), IDLE_FRAMES);
+}
+
+/// The windows of `which` that nobody holds and no slot shows, taken out of the
+/// table: nobody is given one of them any more.
+fn take_windows(which: impl Fn(&Shadow) -> bool) -> Vec<Arc<Shadow>> {
+    let unheld = |s: &Arc<Shadow>| Arc::strong_count(s) == 1 && crate::host::references(&s.buffer) == 1;
+    // Held from the look to the removal: `loose` hands a copy out under the same
+    // lock, so none is handed out in between.
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let idle: Vec<(u64, u64)> =
+        map.iter().filter(|(_, s)| Arc::strong_count(s) == 1 && which(s) && unheld(s)).map(|(key, _)| *key).collect();
+    // Nobody is given one of them from here on without this lock ([`found`]);
+    // whoever was until now holds it.
+    for key in &idle {
+        changes(key.0, key.0 + key.1);
+    }
+    let idle: Vec<(u64, u64)> = idle.into_iter().filter(|key| map.get(key).is_some_and(unheld)).collect();
+    windows_went(&idle);
+    #[cfg(feature = "ab")]
+    crate::asks::changed(crate::asks::C::WindowsGone, idle.len() as u64);
+    idle.into_iter().filter_map(|key| map.remove(&key)).collect()
 }
 
 // Local change (VIctory-Lite): window eviction under shared-memory pressure,
@@ -3987,6 +3990,24 @@ impl Shadow {
     pub(crate) fn bound(&self, route: usize, address: u64, len: u64) {
         let from = address.saturating_sub(self.start).min(self.len);
         self.seen.bound(route, from, (from + len).min(self.len));
+    }
+
+    /// A window is handed out for an ask of `[address, end)`.
+    fn asked_for(&self, address: u64, end: u64, unsized_ask: bool) {
+        // (Read first: the lines are shared by all recording threads.)
+        let now = crate::host::moment();
+        if self.used.load(Ordering::Relaxed) != now {
+            self.used.store(now, Ordering::Relaxed);
+        }
+        if self.asked[0].load(Ordering::Relaxed) > address {
+            self.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if self.asked[1].load(Ordering::Relaxed) < end {
+            self.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+        if unsized_ask && self.unsized_asks.load(Ordering::Relaxed) == 0 {
+            self.unsized_asks.store(1, Ordering::Relaxed);
+        }
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -6041,28 +6062,57 @@ struct Entry {
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// To change it: whoever does says first of which title memory ([`changes`]).
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How often [`BUFFERS`] was taken to be changed.
-static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+/// How often the answers to asks for a stretch of title memory
+/// ([`CHANGES_IN`] bytes) changed: what threads remember ([`FOUND`]) is of one
+/// count. (One count for all memory took every thread's answers away each time
+/// the title made or released any buffer, once or twice a frame.)
+///
+/// An ask goes by the stretch its address lies in; a buffer or a window that
+/// answers it reaches into that stretch.
+static CHANGED: [AtomicU64; 4096] = [const { AtomicU64::new(1) }; 4096];
+
+const CHANGES_IN: u64 = WINDOW;
+
+fn changed_of(address: u64) -> &'static AtomicU64 {
+    &CHANGED[(address / CHANGES_IN) as usize % CHANGED.len()]
+}
+
+/// Answers to asks for title memory in `[from, to)` change. Under the lock of the
+/// table that changes, ahead of the change, and ahead of the look whether
+/// anybody holds what goes.
+fn changes(from: u64, to: u64) {
+    #[cfg(feature = "ab")]
+    crate::asks::changed(crate::asks::C::BuffersChanged, 1);
+    let stretches = from / CHANGES_IN..=to.max(from + 1).div_ceil(CHANGES_IN) - 1;
+    for stretch in stretches.take(CHANGED.len()) {
+        changed_of(stretch * CHANGES_IN).fetch_add(1, Ordering::SeqCst);
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
 
 /// Answers a thread remembers.
-const FOUND_MOST: usize = 1024;
+const FOUND_MOST: usize = 2048;
 
-/// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
+/// An ask (address, bytes; [`ANY`]), the count of changes it was answered at, and
+/// the answer.
 type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
 
+/// With an ask's bytes: it takes any window that holds its range ([`find_any`]).
+const ANY: u64 = 1 << 63;
+
 thread_local! {
-    /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
-    /// ask: the same buffers are asked about draw after draw, from five
-    /// threads, each time through the map's lock and a dozen of its nodes
-    /// (7 % of the recording threads' time, profile waits-1).
+    /// The last answers of [`lookup`], by a hash of the ask: the same copies
+    /// are asked about draw after draw, from eight threads, each time through a
+    /// table's lock and a dozen of its nodes (7 % of the recording threads'
+    /// time, profile waits-1; of a hundred thousand asks a frame 27,000 were
+    /// for windows, which were not remembered at first: they walk the buffers
+    /// in vain before, and 4,000 of them took the windows' lock for
+    /// themselves).
     static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -6073,24 +6123,32 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 54) as usize % FOUND_MOST
+    (h >> 50) as usize % FOUND_MOST
+}
+
+/// Whether windows are remembered as buffers' copies are
+/// (`VICTORY_QUICK_WINDOWS=0`: not).
+fn quick_windows() -> bool {
+    crate::toggled!("VICTORY_QUICK_WINDOWS")
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let count = changed_of(address);
+    let changed = count.load(Ordering::SeqCst);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
         ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
+    // Whoever takes a table to let a copy go that nobody holds finds it held
     // now, or had counted before: then it is not handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (count.load(Ordering::SeqCst) == changed).then_some(shadow)
 }
 
-/// Remembers an answer given while `changed` was the count.
+/// Remembers an answer that was looked for after `changed` was the count of the
+/// ask's stretch.
 fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
@@ -6115,6 +6173,7 @@ const LONG_FROM: u64 = 1 << 20;
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let mut map = buffers();
+    changes(start, start + len);
     map.insert(
         (start, resource),
         Entry {
@@ -6133,6 +6192,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
     let mut map = buffers();
+    if let Some(entry) = map.get(&(start, resource)) {
+        changes(start, entry.end);
+    }
     if map.remove(&(start, resource)).is_some_and(|e| e.end - start >= LONG_FROM) {
         LONG.write().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
     }
@@ -6142,7 +6204,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -6164,13 +6226,17 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        for key in &keys {
+            changes(key.0, key.0 + key.1);
+        }
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (key, entry) in map.range_mut(..(end, 0)).rev().take(256) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                changes(key.0, entry.end);
                 gone.extend(entry.shadow.take());
             }
         }
@@ -6268,25 +6334,46 @@ pub(crate) fn holding(from: usize, to: usize) -> Vec<Arc<Shadow>> {
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
+    #[cfg(feature = "ab")]
+    crate::asks::add(crate::asks::C::Finds, 1);
+    let end = address.checked_add(len.max(1))?;
+    let named = if any { len | ANY } else { len };
+    if quick
+        && let Some(shadow) = found(address, named)
+        && (!shadow.window || quick_windows())
+    {
+        #[cfg(feature = "ab")]
+        crate::asks::add(crate::asks::C::FindsQuick, 1);
+        if shadow.window {
+            shadow.asked_for(address, end, len <= 1);
+        }
         return Some(shadow);
     }
-    let end = address.checked_add(len.max(1))?;
+    // (Before the look: what changes from here on takes the answer away.)
+    let changed = changed_of(address).load(Ordering::SeqCst);
+    let window = || {
+        let shadow = loose(address, end, len <= 1, any)?;
+        if quick && quick_windows() {
+            remember(address, named, changed, &shadow);
+        }
+        Some(shadow)
+    };
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
             // The copy is made already (nearly always).
             Some((_, Entry { shadow: Some(shadow), .. })) => {
+                #[cfg(feature = "ab")]
+                crate::asks::add(crate::asks::C::FindsBuffer, 1);
                 if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, named, changed, shadow);
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return window();
             }
         }
     }
@@ -6299,7 +6386,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return window();
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6648,30 +6735,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (cell, _) = window_of(address, end, WINDOW);
     let named = if unsized_ask { unsized_window(address, reach()) } else { window_of(address, end, window()) };
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| shadow.asked_for(address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
+            #[cfg(feature = "ab")]
+            crate::asks::add(crate::asks::C::FindsRead, 1);
             note(shadow);
             return Some(shadow.clone());
         }
     }
+    #[cfg(feature = "ab")]
+    crate::asks::add(crate::asks::C::FindsWrite, 1);
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
@@ -6689,6 +6765,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    #[cfg(feature = "ab")]
+    crate::asks::changed(crate::asks::C::WindowsMade, 1);
+    // (Asks that take any window, and those without a length, may take this one
+    // from here on.)
+    changes(start, start + len);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -6873,9 +6954,108 @@ mod write_combined_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        reach_of, tail_of, unsized_window, window_of,
+        WINDOW, cover, default_card_limits_mb, find, found, grid, holder, longest_tail, resolve_card_limits,
+        reach_of, register, tail_of, take_windows, unregister, unsized_window, window_of,
     };
+    use std::sync::Arc;
+
+    /// What a thread remembers of asks for memory outside buffers: the window
+    /// gives way to a buffer made over it, answers again when that goes, and is
+    /// not handed out any more once it is let go.
+    #[test]
+    fn remembered_windows_give_way() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        // (Addresses nothing else asks for; only named, never read.)
+        let at = 0x6A12_4000_0000u64;
+        let ask = at + 0x300;
+        let same = |a: &Option<Arc<super::Shadow>>, b: &Arc<super::Shadow>| a.as_ref().is_some_and(|a| Arc::ptr_eq(a, b));
+        let window = find(ask, 64).expect("a window");
+        // (Remembered from the second ask on: making it was a change.)
+        assert!(window.window && same(&find(ask, 64), &window) && same(&found(ask, 64), &window));
+        // A buffer elsewhere changes nothing here.
+        register(1, at + (64 << 20), 4096);
+        assert!(same(&found(ask, 64), &window));
+        unregister(1, at + (64 << 20));
+        assert!(same(&found(ask, 64), &window));
+        // One over it, and what is past that one's end.
+        register(2, at, 8192);
+        assert!(found(ask, 64).is_none());
+        let buffer = find(ask, 64).expect("the buffer's copy");
+        assert!(!buffer.window && buffer.span() == (at, 8192));
+        assert!(same(&find(ask, 64), &buffer) && same(&find(at + 8000, 4096), &window));
+        unregister(2, at);
+        assert!(found(ask, 64).is_none());
+        assert!(same(&find(ask, 64), &window) && same(&found(ask, 64), &window));
+        // Held, it stays; what the thread remembers holds nothing.
+        let ours = |s: &super::Shadow| s.span().0 == at;
+        assert!(take_windows(ours).is_empty());
+        assert!(same(&find(ask, 64), &window));
+        drop(window);
+        let gone = take_windows(ours);
+        assert_eq!(gone.len(), 1);
+        assert!(found(ask, 64).is_none());
+        assert!(find(ask, 64).is_some_and(|anew| !Arc::ptr_eq(&anew, &gone[0])));
+        assert_eq!(take_windows(ours).len(), 1);
+    }
+
+    /// Windows are let go while threads that remember them ask for them: none
+    /// that went is in anybody's hands.
+    #[test]
+    fn windows_that_went_are_in_nobodys_hands() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let at = 0x6A13_4000_0000u64;
+        let went: Mutex<Vec<Arc<super::Shadow>>> = Mutex::default();
+        let (stop, asked, taken) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for n in 0..4u64 {
+                let (went, stop, asked) = (&went, &stop, &asked);
+                s.spawn(move || {
+                    let mut turn = n;
+                    while !stop.load(Ordering::Relaxed) {
+                        let window = find(at + 64 * (turn % 3), 64).expect("a window");
+                        for _ in 0..turn % 40 {
+                            std::hint::spin_loop();
+                        }
+                        if turn.is_multiple_of(8) {
+                            let went = went.lock().unwrap();
+                            assert!(!went.iter().any(|g| Arc::ptr_eq(g, &window)), "let go while held");
+                        }
+                        drop(window);
+                        turn += 1;
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        if turn.is_multiple_of(16) {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+            let began = std::time::Instant::now();
+            while began.elapsed() < std::time::Duration::from_millis(1500) {
+                // (No window of another address: other tests' stay.)
+                let gone = take_windows(|s| s.span().0 == at);
+                if gone.is_empty() {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                taken.fetch_add(1, Ordering::Relaxed);
+                let mut went = went.lock().unwrap();
+                went.extend(gone);
+                let many = went.len().saturating_sub(8);
+                went.drain(..many);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let (asked, taken) = (asked.into_inner(), taken.into_inner());
+        println!("{asked} asks, {taken} windows let go meanwhile");
+        assert!(asked > 1000 && taken > 10);
+        take_windows(|s| s.span().0 == at);
+    }
 
     #[test]
     fn card_limits_scale_with_local_vram_budget() {
@@ -7061,7 +7241,7 @@ mod window_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
+    let mut all: Vec<(u64, u64, u64)> = buffers_read()
         .values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();

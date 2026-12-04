@@ -561,11 +561,13 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// What those slots show.
+    shown: crate::host::Shown,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootRead, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
@@ -579,13 +581,29 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        self.slots_back();
     }
 }
 
 impl State {
+    /// The dynamic slots go back to their heaps, and what they showed goes.
+    fn slots_back(&mut self) {
+        let mut taken = std::mem::take(&mut self.dynamic);
+        let mut runs = Vec::with_capacity(taken.len());
+        while let Some(&(heap, id, ..)) = taken.first() {
+            runs.clear();
+            taken.retain(|&(h, i, first, n)| {
+                let other = (h, i) != (heap, id);
+                if !other {
+                    runs.push((first, n));
+                }
+                other
+            });
+            crate::descriptor::release_dynamic(heap, id, &runs, self.shown.any());
+        }
+        self.shown.let_go();
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -601,9 +619,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        self.slots_back();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -696,6 +712,14 @@ pub(crate) fn take_dropped() -> u64 {
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+/// [`RootSlot`] of a root SRV, and when its copy was last brought up to date
+/// ([`HostList::title_epoch`]).
+struct RootRead {
+    index: u32,
+    shadow: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    fresh: u64,
+}
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -2298,6 +2322,7 @@ impl State {
                     // builder's counters are at such addresses.)
                     let bias = offset & 15;
                     host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                    self.shown.hold(&s.buffer);
                 }
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
@@ -2350,9 +2375,9 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
-        let (index, shadow) = match self.root_srv_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
+        let slot = match self.root_srv_slots.entry(key) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(new) => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1).or_else(|| {
                     crate::host::settle_for_fence();
@@ -2361,8 +2386,6 @@ impl State {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
-                self.root_srv_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
                         // SAFETY: a live buffer.
@@ -2374,6 +2397,7 @@ impl State {
                             list.hold_place(place);
                         }
                         let buffer = place.as_ref().map_or(&s.buffer, |place| &place.buffer);
+                        self.shown.hold(buffer);
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
@@ -2393,19 +2417,24 @@ impl State {
                     }
                     None => host.null_raw_at(index),
                 }
-                (index, shadow)
+                new.insert(RootRead { index, shadow: shadow.map(|(_, s)| s), fresh: 0 })
             }
         };
+        let index = slot.index;
         // As for root descriptors (`root_view`): all that is left of the
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
-        if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+        if let Some((a, s)) = address.zip(slot.shadow.as_ref()) {
+            let now = list.title_epoch();
+            if slot.fresh != now || !buffers_once() {
+                s.refresh(list, a, s.left(a));
+                slot.fresh = now;
+            }
             crate::near::used(s, crate::near::FETCHED);
             #[cfg(feature = "ab")]
             {
-                s.bound(crate::reads::ROOT_TABLE, *a, s.left(*a));
-                crate::reads::head(*a, param, compute, self.pipeline, || {
+                s.bound(crate::reads::ROOT_TABLE, a, s.left(a));
+                crate::reads::head(a, param, compute, self.pipeline, || {
                     crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.clone())
                 });
             }
@@ -4732,22 +4761,18 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let mut views = listed_views(self.recording);
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
-                    }
+                    read_record(list, &mut views, Some(u.kind), table + u64::from(u.table_offset_dwords) * 4);
                 }
                 for k in selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
-                    let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
-                    }
+                    read_record(list, &mut views, None, table + u64::from(k) * 32);
+                }
+                if let Some(views) = views {
+                    views.give();
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -4789,43 +4814,27 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
-            let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
-            let recording = self.recording;
+            let mut views = listed_views(self.recording);
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
+                if let Some(views) = &mut views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut held)
+                    && let Some(listed) = host.make_listed(views, words, index, &mut self.shown, &mut held)
                 {
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
                         .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
-                        let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
-                            if listed.ready.2 {
-                                TESTED_DEPTH.set((tested.0, true));
-                            }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
-                            }
-                        }
+                        readable_listed(list, kind, listed);
                     }
                     // (Told once per record and recording; with
                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
@@ -4843,9 +4852,6 @@ impl State {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
-                    if was != (listed.ready, listed.tabled) {
-                        crate::descriptor::host::note_listed(recording, words, listed);
-                    }
                     continue;
                 }
                 let used = group.entry(k);
@@ -4860,7 +4866,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view, &mut held);
+                        host.make_at(index, &view, &mut self.shown, &mut held);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4890,6 +4896,9 @@ impl State {
                 }
             }
             made.push((slot, first * 32));
+            if let Some(views) = views {
+                views.give();
+            }
         }
         for place in &held {
             list.hold_place(place);
@@ -5820,6 +5829,91 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+/// What this thread knows of the views `recording` (0: none yet) named, if lists
+/// make a view once.
+fn listed_views(recording: u64) -> Option<Box<crate::descriptor::host::listed::ListViews>> {
+    use crate::descriptor::host::listed::{ListViews, list_views};
+    (recording != 0 && list_views()).then(|| ListViews::take(recording)).flatten()
+}
+
+/// Whether the title memory behind a buffer view is brought up to date once, and
+/// declared written once, until the list writes title memory
+/// ([`HostList::title_epoch`]): asked again, the list finds it has done so
+/// (`VICTORY_BUFFERS_ONCE=0`: asked at every draw behind a change of any
+/// texture's state).
+fn buffers_once() -> bool {
+    crate::toggled!("VICTORY_BUFFERS_ONCE")
+}
+
+/// [`readable`] for a view the recording knows, with what it knows of it.
+fn readable_listed(list: &HostList, kind: ResourceType, listed: &mut crate::descriptor::host::listed::ListView) {
+    if let Some(behind) = &mut listed.behind
+        && buffers_once()
+    {
+        let (shadow, address, len) = (&behind.shadow, behind.address, behind.len);
+        let now = list.title_epoch();
+        if behind.fresh != now {
+            shadow.refresh(list, address, len);
+            behind.fresh = now;
+        }
+        #[cfg(feature = "ab")]
+        shadow.bound(crate::reads::TABLE, address, len);
+        match kind {
+            ResourceType::Srv => crate::near::used(shadow, crate::near::NAMED),
+            // (As in `readable`.)
+            ResourceType::Uav if STORES.get() || !write_skip() => {
+                if behind.written != now {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(address, len, 0);
+                    shadow.gpu_writes(list, address, len);
+                    behind.written = now;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    let tested = TESTED_DEPTH.get();
+    if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+        if listed.ready.2 {
+            TESTED_DEPTH.set((tested.0, true));
+        }
+        return;
+    }
+    let _ = crate::residency::take_staging_deferred();
+    TESTED_DEPTH.set((tested.0, false));
+    readable(list, kind, &listed.view);
+    let depth = TESTED_DEPTH.get().1;
+    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+    if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+        listed.ready = (list.epoch(), tested.0, depth);
+    }
+}
+
+/// Brings what the record at `handle` names up to date for a reader of `kind`
+/// (`None`: of the kind its view is for).
+fn read_record(
+    list: &HostList,
+    views: &mut Option<Box<crate::descriptor::host::listed::ListViews>>,
+    kind: Option<ResourceType>,
+    handle: u64,
+) {
+    if buffers_once()
+        && let Some(views) = views
+        && let Some(words) = crate::descriptor::record_at(handle)
+        && let Some(listed) = views.known(words)
+        && listed.behind.is_some()
+    {
+        if let Some(kind) = kind.or(listed.kind) {
+            readable_listed(list, kind, listed);
+        }
+    } else if let Some(view) = crate::descriptor::view(handle)
+        && let Some(kind) = kind.or_else(|| view_kind(&view))
+    {
+        readable(list, kind, &view);
     }
 }
 

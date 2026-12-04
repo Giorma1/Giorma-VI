@@ -128,6 +128,8 @@ mod bus_probe;
 #[cfg(all(windows, test))]
 mod tiled_probe;
 #[cfg(all(windows, feature = "ab"))]
+mod asks;
+#[cfg(all(windows, feature = "ab"))]
 mod waits;
 #[cfg(all(windows, feature = "ab"))]
 mod without;

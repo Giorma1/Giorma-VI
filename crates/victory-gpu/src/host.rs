@@ -87,6 +87,8 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// What a list's slots showed ([`Shown`]).
+    Shown(Vec<ID3D12Resource>),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -495,6 +497,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
+    #[cfg(feature = "ab")]
+    crate::asks::add(crate::asks::C::Retired, 1);
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
@@ -504,6 +508,53 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+}
+
+/// What the descriptor slots a list took for itself show, held for them all
+/// until the slots are given back.
+///
+/// Each slot held what it showed, and let go of it when it was made anew:
+/// 72,000 references a frame that every translating thread put behind the same
+/// lock, one at a time (it waited there for a tenth of its time at the prison
+/// guard's door), and that one thread then dropped one after the other.
+#[derive(Default)]
+pub(crate) struct Shown {
+    held: Vec<ID3D12Resource>,
+    /// The last ones held, by a hash of their addresses: most views are of the
+    /// same few.
+    last: [usize; 32],
+}
+
+impl Shown {
+    pub(crate) fn hold(&mut self, shown: &ID3D12Resource) {
+        let at = shown.as_raw() as usize;
+        let last = &mut self.last[((at as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize];
+        if *last != at {
+            *last = at;
+            self.held.push(shown.clone());
+        }
+    }
+
+    /// Whether it holds anything.
+    pub(crate) fn any(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The slots show none of it any more: all is dropped when what runs now, and
+    /// may have read them, has finished.
+    pub(crate) fn let_go(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        self.last = [0; 32];
+        let held = std::mem::take(&mut self.held);
+        #[cfg(feature = "ab")]
+        crate::asks::add(crate::asks::C::Shown, held.len() as u64);
+        let queued = crate::queue::queued();
+        let started = STARTED.load(Ordering::Acquire) + queued;
+        RETIREMENTS[1].fetch_add(held.len() as u64, Ordering::Relaxed);
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Shown(held)));
+    }
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -1110,6 +1161,37 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// What a list's slots show is held once however many of them show it, and
+    /// until after the slots were given back.
+    #[test]
+    fn what_slots_show_is_held_once() {
+        use super::references;
+        let Some(host) = super::host() else {
+            return; // no host GPU
+        };
+        let [(a, _), (b, _)] = [0, 1].map(|_| host.shared_buffer(1 << 16).expect("a buffer"));
+        let before = (references(&a), references(&b));
+        let mut shown = super::Shown::default();
+        shown.let_go();
+        assert!(!shown.any());
+        for _ in 0..100 {
+            shown.hold(&a);
+        }
+        assert!(shown.any());
+        assert_eq!((references(&a), references(&b)), (before.0 + 1, before.1));
+        for _ in 0..100 {
+            shown.hold(&b);
+        }
+        assert_eq!((references(&a), references(&b)), (before.0 + 1, before.1 + 1));
+        // What ran may read them still.
+        shown.let_go();
+        assert!(!shown.any());
+        assert_eq!((references(&a), references(&b)), (before.0 + 1, before.1 + 1));
+        // The next list's hold of its own.
+        shown.hold(&a);
+        assert_eq!(references(&a), before.0 + 2);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -1347,6 +1429,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// As [`HostList::epoch`], for title memory alone ([`HostList::title_epoch`]).
+    title: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// Draws, dispatches and copies since its last wait ([`crate::waits`]).
@@ -4663,6 +4747,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                title: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "ab")]
                 work: std::sync::atomic::AtomicU64::new(1),
@@ -7100,7 +7185,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
-        self.changed_something();
+        self.title_changed();
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
@@ -7175,6 +7260,19 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Another number each time the list writes title memory, and after a reset:
+    /// what was brought up to date of a host copy at this number, or declared
+    /// written, is so until then ([`HostList::defer_refresh`]).
+    pub(crate) fn title_epoch(&self) -> u64 {
+        self.title.load(Ordering::Relaxed)
+    }
+
+    /// The list writes title memory, or begins.
+    fn title_changed(&self) {
+        self.title.store(next_epoch(), Ordering::Relaxed);
+        self.changed_something();
     }
 
     /// A title call that may record into the list (all but indirect
@@ -7768,7 +7866,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.title_written();
-        self.changed_something();
+        self.title_changed();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -8208,7 +8306,7 @@ impl HostList {
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.title_written();
         drop(deferred);
-        self.changed_something();
+        self.title_changed();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -10172,6 +10270,8 @@ impl Meter {
         spans::line(frames);
         #[cfg(feature = "ab")]
         parts::line(frames);
+        #[cfg(feature = "ab")]
+        crate::asks::line(frames);
         #[cfg(feature = "ab")]
         crate::waits::line(frames);
         #[cfg(feature = "ab")]
