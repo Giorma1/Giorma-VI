@@ -31,6 +31,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+#[cfg(feature = "ab")]
+mod meter;
 pub mod plan;
 
 pub use plan::Mode;
@@ -1486,6 +1488,10 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             return fail("a texture cannot be in the state DLSS needs");
         }
         textures[i] = Some((texture, legal));
+    }
+    #[cfg(feature = "ab")]
+    if meter::on() {
+        meter::look(&host.list, &textures, &camera, up.frame_ms);
     }
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
