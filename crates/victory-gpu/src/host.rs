@@ -10275,6 +10275,8 @@ impl Meter {
         #[cfg(feature = "ab")]
         crate::waits::line(frames);
         #[cfg(feature = "ab")]
+        crate::value_wait::line(frames);
+        #[cfg(feature = "ab")]
         crate::without::line(frames);
         #[cfg(feature = "ab")]
         crate::reads::line(frames, crate::shadow::read_lately);

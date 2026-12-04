@@ -1,7 +1,8 @@
-//! Measuring (builds with the feature `ab`): what the threads that translate
-//! the title's lists ask for and make over and over: descriptors in slots of
-//! their own, views, and host copies by address; and how much of it an answer
-//! kept from before would have served.
+//! Measuring (builds with the feature `ab`, with `VICTORY_ASKS=1`: the counting
+//! costs the threads time of its own): what the threads that translate the
+//! title's lists ask for and make over and over: descriptors in slots of their
+//! own, views, and host copies by address; and how much of it an answer kept from
+//! before would have served.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -48,8 +49,15 @@ counts! {
 static COUNTS: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 const _: () = assert!(NAMES.len() == 26);
 
+fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASKS").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn add(what: C, n: u64) {
-    COUNTS[what as usize].fetch_add(n, Relaxed);
+    if on() {
+        COUNTS[what as usize].fetch_add(n, Relaxed);
+    }
 }
 
 /// Changes of what finds answer.
@@ -64,6 +72,9 @@ pub(crate) fn changed(what: C, n: u64) {
 
 /// A view made anew for a recording: the record's words.
 pub(crate) fn made(words: [u32; 3]) {
+    if !on() {
+        return;
+    }
     const SHARDS: usize = 64;
     static ANY: [Mutex<Option<HashMap<[u32; 3], u64>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
     thread_local! {
@@ -90,6 +101,9 @@ pub(crate) fn made(words: [u32; 3]) {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    if !on() {
+        return;
+    }
     let text: Vec<String> = NAMES
         .iter()
         .zip(&COUNTS)
