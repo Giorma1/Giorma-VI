@@ -20,6 +20,8 @@ mod ahead;
 #[cfg(windows)]
 mod alias;
 #[cfg(windows)]
+mod alloc;
+#[cfg(windows)]
 mod black_trace;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]

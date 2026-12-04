@@ -1109,10 +1109,13 @@ fn frame_ends() {
     crate::timeline::presented();
     #[cfg(feature = "diagnostics")]
     crate::faultbook::frame();
-    crate::ab::presented(|_switch, _was, _will| {
+    crate::ab::presented(|switch, _was, will| {
         #[cfg(feature = "diagnostics")]
-        if _switch == "VICTORY_ASYNC_SUBMIT" && _was && !_will {
+        if switch == "VICTORY_ASYNC_SUBMIT" && _was && !will {
             behind::leave();
+        }
+        if switch == "VICTORY_ALLOC" {
+            crate::alloc::switch(will);
         }
     });
 }

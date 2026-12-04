@@ -64,13 +64,15 @@ pub(crate) fn frame() {
     let kinds = crate::resource::KINDS.each_ref().map(|c| c.load(Relaxed));
     let [textures, small, staging, buffers] = crate::pool::memory();
     let turns = crate::shadow::TURN_STATS.each_ref().map(|c| c.swap(0, Relaxed));
+    let [lists, fetched, theirs, ended] = crate::alloc::totals();
     tracing::info!(
         "memory: the card {} of {} MB, shared with the PC {} of {} MB, the PC has {} MB free; textures the title fills: {} alive {} MB; \
          since the last line: {:.0} made a second, {} let go ({} MB, {} of them with their slots), {} made again ({} MB, {} within two \
          seconds of going); windows of title memory: {} alive {} MB, let go {} ({} MB), made {} ({} MB), of them back within 15 seconds {} ({} MB); allocations a second: {:.0} upload ({:.1} MB), \
          {:.0} shared ({:.1} MB), {:.0} card ({:.1} MB), waited {:.0} ms a second to be resident and {:.0} ms to be mapped; blocks, MB and \
          what of it is held: textures {textures:?}, small ones {small:?}, staging {staging:?}, buffers {buffers:?}; {} refused by the host \
-         since the start; put into copies by the card, in its turn: {:.0} a second ({:.1} MB), {} without memory,          {} waits for them; memory the submissions' sends come from: {} MB",
+         since the start; put into copies by the card, in its turn: {:.0} a second ({:.1} MB), {} without memory, {} waits for them; memory the submissions' sends come from: {} MB; the \
+         layer's own lists: {} MB, {:.0} bunches of blocks fetched a second, {:.0} blocks of Windows' heap, {} threads ended",
         mb(used),
         mb(budget),
         mb(shared),
@@ -107,6 +109,10 @@ pub(crate) fn frame() {
         turns[2],
         turns[3],
         mb(crate::host::sends_alive()),
+        mb(lists),
+        each(fetched),
+        each(theirs),
+        ended,
     );
 }
 

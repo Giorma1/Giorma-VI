@@ -51,8 +51,8 @@ pub(crate) fn shown(from: usize, to: usize) -> Vec<(usize, usize, usize)> {
 /// Whether what a submission's shaders write goes into the copies of the same bytes at other addresses too, on the card behind its
 /// lists (`VICTORY_ALIAS=0`: not before it has landed, as it was).
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::shadow::relay() && crate::land::on() && std::env::var_os("VICTORY_ALIAS").is_none_or(|v| v != "0"))
+    static MAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MAY.get_or_init(|| crate::shadow::relay() && crate::land::on()) && crate::toggled!("VICTORY_ALIAS")
 }
 
 /// What a submission's shaders may write of `from`, from title address `here` on, and where `to` holds the same bytes: `len` of them.
