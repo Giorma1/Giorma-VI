@@ -126,6 +126,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Its second place, on the card ([`crate::near`]).
+    pub(crate) near: crate::near::Side,
     /// How it is bound ([`crate::reads`]).
     #[cfg(feature = "ab")]
     seen: crate::reads::Seen,
@@ -3974,6 +3976,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            near: Default::default(),
             #[cfg(feature = "ab")]
             seen: Default::default(),
         }
@@ -4003,6 +4006,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.near.bar();
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5136,6 +5140,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to {
+            self.near.changed(from - start, to - start);
+        }
         let number = self.in_turn.load(Ordering::Acquire);
         if number != 0 && from < to {
             let mut turns = TURNS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5214,6 +5221,19 @@ impl Shadow {
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Whether it may have a second place on the card ([`crate::near`]): a window
+    /// in the PC's memory that no shader writes, whose changes are known.
+    pub(crate) fn may_be_near(&self) -> bool {
+        self.window
+            && !self.mapped
+            && self.place.is_none()
+            && self.card.get().is_none()
+            && self.len <= crate::near::MOST
+            && !self.written()
+            && !self.near.barred()
+            && !self.unwatched()
     }
 
     /// `bytes` were put into title memory at `address`, and the submission

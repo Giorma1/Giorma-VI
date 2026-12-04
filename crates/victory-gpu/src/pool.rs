@@ -197,19 +197,33 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+pub(crate) struct Ranges(BTreeMap<u64, u64>);
 
 impl Ranges {
-    fn new(size: u64) -> Ranges {
+    pub(crate) fn new(size: u64) -> Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    pub(crate) fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let found = self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
         })?;
+        Some(self.cut(found, len))
+    }
+
+    /// The highest one.
+    pub(crate) fn take_high(&mut self, len: u64, align: u64) -> Option<u64> {
+        let found = self.0.iter().rev().find_map(|(&start, &size)| {
+            let at = (start + size).checked_sub(len)? / align * align;
+            (at >= start).then_some((start, size, at))
+        })?;
+        Some(self.cut(found, len))
+    }
+
+    /// Takes `len` bytes at `at` out of the free range `start`, `size` long.
+    fn cut(&mut self, (start, size, at): (u64, u64, u64), len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -217,10 +231,10 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
-    fn give(&mut self, mut start: u64, mut len: u64) {
+    pub(crate) fn give(&mut self, mut start: u64, mut len: u64) {
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
@@ -1174,6 +1188,21 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn ranges_are_cut_from_the_end_too() {
+        let mut r = Ranges::new(1000);
+        assert_eq!(r.take_high(100, 64), Some(896));
+        assert_eq!(r.take_high(128, 64), Some(768));
+        assert_eq!(r.take(700, 64), Some(0));
+        // The highest place that is large enough, between two that are taken.
+        assert_eq!(r.take_high(64, 64), Some(704));
+        assert_eq!(r.take_high(64, 64), None);
+        for (at, len) in [(896, 100), (0, 700), (704, 64), (768, 128)] {
+            r.give(at, len);
+        }
+        assert!(r.whole(1000));
     }
 
     #[test]

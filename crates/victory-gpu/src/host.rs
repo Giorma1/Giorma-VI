@@ -2656,6 +2656,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// The places it puts bytes into ([`crate::near`]), alive until it has run.
+    _near: Vec<std::sync::Arc<crate::near::Place>>,
     /// What its lists write in copies whose bytes others hold at other
     /// addresses, and the list that puts it into those, run behind them
     /// ([`crate::alias`]).
@@ -2711,6 +2713,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// The places on the card its commands and descriptors name
+    /// ([`crate::near`]), by their numbers.
+    places: std::collections::HashMap<u32, std::sync::Arc<crate::near::Place>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -4231,7 +4236,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
-pub(crate) use send::{alive as sends_alive, goes_as_words, words_under};
+pub(crate) use send::{alive as sends_alive, goes_as_words, sends_own, words_under};
 #[cfg(feature = "ab")]
 mod parts;
 #[cfg(feature = "ab")]
@@ -4833,14 +4838,16 @@ impl Host {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
-        // What the card puts into copies of one side.
+        // What the card puts into copies of one side, and into places of its own.
         let turns = crate::shadow::take_turns();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && turns.is_empty() {
+        let mut near = crate::near::take();
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && turns.is_empty() && near.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             crate::shadow::put_turns_now(&turns);
+            near.again();
             return None;
         };
         // A copy whose shader writes are declared for the first time gets
@@ -4862,12 +4869,13 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty, &turns) } else { None };
+        let own = if send::own() { send::take(self, &dirty, &turns, &near.changed) } else { None };
         if own.is_none() {
             crate::shadow::put_turns_now(&turns);
+            near.again();
         }
         taking.end();
-        if !dirty.is_empty() || !turns.is_empty() && own.is_some() {
+        if !dirty.is_empty() || !turns.is_empty() && own.is_some() || !near.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4893,6 +4901,7 @@ impl Host {
                     if let Some(own) = &own {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
+                    near.fill(list, |window| own.is_some() && turns.iter().any(|t| Arc::ptr_eq(&t.0, window)));
                     for (shadow, ranges) in &dirty {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
@@ -4976,7 +4985,8 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().chain(turns).map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().chain(turns).map(|(shadow, _)| shadow).chain(near.fills.iter().map(|f| f.0.clone())).collect(),
+            _near: near.changed.into_iter().map(|c| c.0).chain(near.fills.into_iter().map(|f| f.1)).collect(),
             lists: used,
             sent_as,
             looks,
@@ -6355,6 +6365,7 @@ impl Host {
             Vec::new()
         };
         crate::alias::alike(&echoed, crate::shadow::prepared_after());
+        crate::near::look(self);
         let card = self.card_before(&declared, &picked, flown, echoed);
         let echoed = card.as_ref().map_or_else(Vec::new, |card| crate::alias::declare(&card.echoed));
         if let Some(probe) = probe {
@@ -8144,6 +8155,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps `place` where it is until the list is reset: something in it was
+    /// made from its address.
+    pub(crate) fn hold_place(&self, place: &std::sync::Arc<crate::near::Place>) {
+        self.deferred().places.entry(place.id()).or_insert_with(|| place.clone());
     }
 
     /// Whether this is the first time since the reset that the list asks

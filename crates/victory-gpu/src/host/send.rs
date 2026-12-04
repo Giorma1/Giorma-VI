@@ -27,6 +27,12 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether what goes up is taken into memory of the submission's own at all: the
+/// places on the card ([`crate::near`]) are brought up to date that way.
+pub(crate) fn sends_own() -> bool {
+    own() && crate::shadow::cards() && host().is_some_and(|h| h.card_ready())
+}
+
 /// Whether the card can put what changes in a copy of one side into it in its
 /// turn (`crate::shadow::puts_in_turn`): there is what the sends need.
 pub(super) fn turns(shadow: &Shadow) -> bool {
@@ -221,11 +227,12 @@ const RUNS_AT_A_TIME: usize = 4096;
 const READ: usize = 256 << 10;
 
 /// Takes what `dirty` sends up out of the CPU sides, and what `turns` puts into
-/// copies of one side out of title memory.
+/// copies of one side, and `near` into places on the card, out of title memory.
 pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
     turns: &crate::shadow::Turns,
+    near: &[(std::sync::Arc<crate::near::Place>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
@@ -245,9 +252,9 @@ pub(super) fn take(
         at += (words as u64 * 8).next_multiple_of(16);
     }
     let mut reads: Vec<(usize, usize, usize)> = Vec::new();
-    let mut puts = Vec::with_capacity(turns.len());
-    for (shadow, ranges) in turns {
-        let title = shadow.span().0 as usize;
+    let mut puts = Vec::with_capacity(turns.len() + near.len());
+    // Ranges of a copy that begins at `title`, taken out of title memory.
+    let mut read = |title: usize, ranges: &[(usize, usize)]| {
         let mut runs = Vec::with_capacity(ranges.len());
         for &(a, b) in ranges {
             runs.push((a, at, b - a));
@@ -257,8 +264,19 @@ pub(super) fn take(
             }
             at += ((b - a) as u64).next_multiple_of(16);
         }
-        puts.push((shadow.buffer.clone(), runs));
+        runs
+    };
+    for (shadow, ranges) in turns {
+        puts.push((shadow.buffer.clone(), read(shadow.span().0 as usize, ranges)));
     }
+    for (place, ranges) in near {
+        let (of, title) = place.of();
+        // (What the copy itself takes in its turn is there already.)
+        let same = turns.iter().position(|t| t.0.id() == of && t.1 == *ranges);
+        let runs = same.map_or_else(|| read(title, ranges), |i| puts[i].1.clone());
+        puts.push((place.buffer.clone(), runs));
+    }
+    let own_turns = turns.len() as u64;
     if at == 0 {
         return None;
     }
@@ -301,7 +319,7 @@ pub(super) fn take(
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
     if !reads.is_empty() {
-        crate::shadow::TURN_STATS[0].fetch_add(puts.len() as u64, Ordering::Relaxed);
+        crate::shadow::TURN_STATS[0].fetch_add(own_turns, Ordering::Relaxed);
         crate::shadow::TURN_STATS[1].fetch_add(reads.iter().map(|r| r.2 as u64).sum(), Ordering::Relaxed);
         // (Pages that are not there read as zeros.)
         crate::land::each_under(reads.len(), &|i| {

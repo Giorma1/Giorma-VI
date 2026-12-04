@@ -1141,9 +1141,10 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
-    let gpu = shadow.gpu(address);
+    let gpu = gpu_of(list, &shadow, address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
+        crate::near::used(&shadow, if srv { crate::near::FETCHED } else { crate::near::NAMED });
         #[cfg(feature = "ab")]
         shadow.bound(crate::reads::ROOT, address, len);
         #[cfg(feature = "diagnostics")]
@@ -1151,6 +1152,18 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+/// The host address `list` reads title address `address` at: in the copy's place on
+/// the card, if it has one ([`crate::near`]).
+fn gpu_of(list: &HostList, shadow: &crate::shadow::Shadow, address: u64) -> u64 {
+    match shadow.near.there() {
+        Some(place) => {
+            list.hold_place(&place);
+            place.gpu(address)
+        }
+        None => shadow.gpu(address),
+    }
 }
 
 macro_rules! once {
@@ -1234,6 +1247,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+        }
+        if shadow.near.shows() {
+            host.show_near(index);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         #[cfg(feature = "ab")]
@@ -1823,10 +1839,11 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            crate::near::used(&shadow, crate::near::FETCHED);
             #[cfg(feature = "ab")]
             shadow.bound(crate::reads::VERTEX, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
+                BufferLocation: gpu_of(list, &shadow, v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
             };
@@ -1843,10 +1860,11 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            crate::near::used(&shadow, crate::near::FETCHED);
             #[cfg(feature = "ab")]
             shadow.bound(crate::reads::INDEX, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
+                BufferLocation: gpu_of(list, &shadow, v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
@@ -2215,6 +2233,7 @@ impl State {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
+            s.near.bar();
             Some(s)
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
@@ -2349,13 +2368,19 @@ impl State {
                         // SAFETY: a live buffer.
                         let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                         let offset = s.gpu(*a) - base;
+                        // (The same bytes lie at the same offsets on the card.)
+                        let place = s.near.there();
+                        if let Some(place) = &place {
+                            list.hold_place(place);
+                        }
+                        let buffer = place.as_ref().map_or(&s.buffer, |place| &place.buffer);
                         if biased {
                             // From the 16 bytes below; the shader adds the
                             // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                             let bias = offset & 15;
-                            host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                            host.raw_at(index, buffer, offset - bias, s.left(*a) + bias);
                         } else if offset.is_multiple_of(16) {
-                            host.raw_at(index, &s.buffer, offset, s.left(*a));
+                            host.raw_at(index, buffer, offset, s.left(*a));
                         } else {
                             // Raw views start on 16 bytes; one from the
                             // aligned start would shift every read.
@@ -2376,6 +2401,7 @@ impl State {
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
+            crate::near::used(s, crate::near::FETCHED);
             #[cfg(feature = "ab")]
             {
                 s.bound(crate::reads::ROOT_TABLE, *a, s.left(*a));
@@ -4581,7 +4607,9 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            if readable(list, u.kind, &view) {
+                host.show_near(index);
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4631,6 +4659,8 @@ impl State {
             }
         }
         let mut made = Few::default();
+        // What of the card's memory the views made here show.
+        let mut held = Vec::new();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -4773,7 +4803,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, &mut held)
                 {
                     let kind = group
                         .entry(k)
@@ -4830,7 +4860,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at(index, &view, &mut held);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4860,6 +4890,9 @@ impl State {
                 }
             }
             made.push((slot, first * 32));
+        }
+        for place in &held {
+            list.hold_place(place);
         }
         made
     }
@@ -5790,14 +5823,22 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+/// `list`'s next command reads (or writes, by `kind`) what `view` is of: it is
+/// brought up to date when the list is submitted. Whether that is a copy with a
+/// place on the card ([`crate::near`]), which the view's slot can show.
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
+    let mut near = false;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
+        if kind == ResourceType::Srv {
+            crate::near::used(&shadow, crate::near::NAMED);
+            near = shadow.near.shows();
+        }
         #[cfg(feature = "ab")]
         shadow.bound(crate::reads::TABLE, address, len);
         if kind == ResourceType::Uav {
@@ -5875,6 +5916,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    near
 }
 
 /// The pixel shaders whose draws get their slots listed

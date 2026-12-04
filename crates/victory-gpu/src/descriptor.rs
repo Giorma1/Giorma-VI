@@ -1666,6 +1666,20 @@ pub(crate) fn unmake_slots(slots: &[(usize, u32)]) -> u64 {
     n
 }
 
+/// The title's slots that show one of the places on the card `ids`
+/// ([`crate::near`]) show the copies' own buffers again. How many there were.
+#[cfg(windows)]
+pub(crate) fn near_back(ids: &std::collections::HashSet<u32>) -> u64 {
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        // SAFETY: a registered heap, live while the lock is held.
+        .filter_map(|&(_, _, at)| unsafe { &*(at as *const Heap) }.host.get()?.as_ref())
+        .map(|host| host.near_back(ids))
+        .sum()
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;

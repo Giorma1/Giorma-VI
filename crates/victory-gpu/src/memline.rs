@@ -114,6 +114,7 @@ pub(crate) fn frame() {
         each(theirs),
         ended,
     );
+    tracing::info!("title memory the card reads most, in its own memory: {}", crate::near::line(seconds));
 }
 
 /// Debugging aid: `VICTORY_BALLAST_MB=<n>[,<seconds>]` holds that much of the

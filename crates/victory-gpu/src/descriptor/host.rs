@@ -230,6 +230,10 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// Per title slot, the place on the card ([`crate::near`]) that its buffer
+    /// view shows instead of the copy's own buffer: its number, 0 for none.
+    /// Written under the slot's lock ([`Made`]); none for samplers.
+    near: Vec<std::sync::atomic::AtomicU32>,
     /// The slots that may be in `placed` (a slot noted there is put here
     /// under its lock, and taken out when it is forgotten there; a slot
     /// another's view made stale stays, which says only "may"): a write of
@@ -2130,6 +2134,7 @@ impl HostHeap {
                 }
                 spans
             },
+            near: std::iter::repeat_with(Default::default).take(if sampler { 0 } else { count as usize }).collect(),
             spanned: Slots::new((count + extra) as usize),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -3543,9 +3548,11 @@ impl HostHeap {
     }
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
-    /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+    /// host cannot. The list it is for is to hold what is put on `held`.
+    pub(crate) fn make_at(&self, index: u32, view: &View, held: &mut Vec<std::sync::Arc<crate::near::Place>>) {
+        let mut place = None;
+        let kept = make_twinned(view, self.at(index), self.twin(index), Some(&mut place));
+        held.extend(place);
         if kept.is_none() {
             if crate::black_trace::on() && is_texture_view(view) {
                 let text: String = format!("{view:?}").chars().take(180).collect();
@@ -3563,8 +3570,15 @@ impl HostHeap {
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// `None` (the slot is not made): not a view kept so. The list is to hold
+    /// what is put on `held`.
+    pub(crate) fn make_listed(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        held: &mut Vec<std::sync::Arc<crate::near::Place>>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3587,7 +3601,9 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let mut place = None;
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), Some(&mut place))?;
+                held.extend(place);
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -3872,6 +3888,12 @@ impl HostHeap {
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
+        // (Whoever makes it of a place on the card says so behind this.)
+        if let Some(near) = self.near.get(index as usize)
+            && near.load(Ordering::Relaxed) != 0
+        {
+            near.store(0, Ordering::SeqCst);
+        }
         self.copy_to(index, 0);
     }
 
@@ -4117,10 +4139,11 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let mut place = None;
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned(&view, self.at(index), self.twin(index), Some(&mut place))
             };
             if kept.is_none() && !self.sampler {
                 if !later && crate::black_trace::on() && is_texture_view(&view) {
@@ -4133,12 +4156,85 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
+            self.near_is(index, place, &view);
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// Title slot `index` was just made of `view` and shows `place`, if there is
+    /// one. Under its lock.
+    fn near_is(&self, index: u32, place: Option<std::sync::Arc<crate::near::Place>>, view: &View) {
+        let (Some(place), Some(near)) = (place, self.near.get(index as usize)) else {
+            return;
+        };
+        near.store(place.id(), Ordering::SeqCst);
+        // (Said before it is asked, as it is to go before the slots that show it
+        // are looked for: one of the two sees the other.)
+        if !place.there() {
+            let kept = make_twinned(view, self.at(index), self.twin(index), None);
+            if kept.is_none() {
+                null_for(view, self.at(index));
+            }
+            self.put(index);
+            self.twin_made(index, kept.is_some() && twinned(view));
+        }
+    }
+
+    /// Whether title slot `index` shows a place on the card.
+    fn shows_near(&self, index: u32) -> bool {
+        self.near.get(index as usize).is_none_or(|near| near.load(Ordering::Relaxed) != 0)
+    }
+
+    /// A draw reads title slot `index`, whose copy has a place on the card by now
+    /// ([`crate::near`]): the slot shows that from here on.
+    pub(crate) fn show_near(&self, index: u32) {
+        if self.shows_near(index) {
+            return;
+        }
+        let _made = self.made.lock(index);
+        let Some(view) = self.made.get(index).filter(|key| *key != 0).and_then(|key| view_at(key as u32, (key >> 32) as u32)) else {
+            return;
+        };
+        let mut place = None;
+        if self.shows_near(index) || make_twinned(&view, self.at(index), self.twin(index), Some(&mut place)).is_none() || place.is_none() {
+            return;
+        }
+        self.put(index);
+        self.twin_made(index, twinned(&view));
+        self.near_is(index, place, &view);
+        crate::near::pointed(1);
+    }
+
+    /// The title's slots that show one of the places `ids` show the copies' own
+    /// buffers again, which were kept as the places were. How many there were.
+    pub(crate) fn near_back(&self, ids: &std::collections::HashSet<u32>) -> u64 {
+        let shows = |near: &std::sync::atomic::AtomicU32| {
+            let id = near.load(Ordering::SeqCst);
+            id != 0 && ids.contains(&id)
+        };
+        let mut n = 0;
+        for (index, near) in self.near.iter().enumerate().filter(|(_, near)| shows(near)) {
+            let index = index as u32;
+            let _made = self.made.lock(index);
+            if !shows(near) {
+                continue;
+            }
+            let view = self.made.get(index).filter(|key| *key != 0).and_then(|key| view_at(key as u32, (key >> 32) as u32));
+            match view.filter(|view| make_twinned(view, self.at(index), self.twin(index), None).is_some()) {
+                Some(view) => {
+                    self.put(index);
+                    self.twin_made(index, twinned(&view));
+                }
+                // (What it was of is gone: made again when it is read again.)
+                None => self.unmake(index),
+            }
+            n += 1;
+        }
+        n
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -4587,6 +4683,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    near: Option<&mut Option<std::sync::Arc<crate::near::Place>>>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -4651,10 +4748,13 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
+    // The same bytes on the card, where there are some ([`crate::near`]).
+    let place = near.is_some().then(|| shadow.near.there()).flatten();
+    let shown = place.as_ref().map_or(&shadow.buffer, |place| &place.buffer);
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+            .CreateShaderResourceView(shown, Some(&desc), at)
     };
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
@@ -4669,8 +4769,8 @@ fn buffer_srv(
             // SAFETY: a live buffer and a slot of our heap.
             let start = unsafe {
                 host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
+                    .CreateShaderResourceView(shown, Some(&desc), twin);
+                shown.GetGPUVirtualAddress() + first * 4
             };
             if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4680,6 +4780,11 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
+    if let Some(near) = near {
+        *near = place;
+    }
+    // (A slot holds the copy's own buffer whichever it shows: that tells whether
+    // a slot shows the copy, `crate::shadow::let_go_idle`.)
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -4718,6 +4823,9 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
+    // (A shader that picks the view by an index may write through it, and nothing
+    // says so.)
+    shadow.near.bar();
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -4955,16 +5063,19 @@ fn constant_bytes(size: u32) -> u32 {
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    make_twinned(view, at, None, None)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
-/// have none).
+/// have none). `near`: a buffer view to read may show the copy's place on the
+/// card ([`crate::near`]) if there is one, which is then put there: whoever asks
+/// for it keeps it, or points the view back when it goes.
 fn make_twinned(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    near: Option<&mut Option<std::sync::Arc<crate::near::Place>>>,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -5067,7 +5178,7 @@ fn make_twinned(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, near)
             } else {
                 None
             }
@@ -5186,7 +5297,7 @@ fn make_twinned(
             if *unordered {
                 buffer_uav(address, len, uav_desc(words), at, twin)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, near)
             }
         }
     }
@@ -6952,19 +7063,20 @@ mod tests {
         };
 
         let s0 = heap.dynamic(4).unwrap();
+        let mut held = Vec::new();
         // R16G16B16A16_UINT (12): 8 bytes + VIEW_INTEGER
         let u16x4 = placed_typed(true, 12, 64);
-        heap.make_at(s0, &u16x4);
+        heap.make_at(s0, &u16x4, &mut held);
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
 
         // R16_SINT (59): 2 bytes + VIEW_INTEGER | VIEW_SIGNED
         let s16 = placed_typed(false, 59, 64);
-        heap.make_at(s0 + 1, &s16);
+        heap.make_at(s0 + 1, &s16, &mut held);
         assert_eq!(read_stride(s0 + 1), 2 | VIEW_INTEGER | VIEW_SIGNED);
 
         // R16G16B16A16_FLOAT (10): 8 bytes, no integer bits
         let f16x4 = placed_typed(true, 10, 64);
-        heap.make_at(s0 + 2, &f16x4);
+        heap.make_at(s0 + 2, &f16x4, &mut held);
         assert_eq!(read_stride(s0 + 2), 8);
 
         // Clearing / nulling / raw views overwrite stale bits cleanly.
@@ -6979,12 +7091,13 @@ mod tests {
         let mut slot_mem = [0u32; 8];
         crate::descriptor::record(slot_mem.as_mut_ptr() as u64, u16x4);
         let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
-        assert!(heap.make_listed(0x1234, rec, s0).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0, &mut held).is_some());
         assert_eq!(read_stride(s0), 8 | VIEW_INTEGER);
         heap.make_null(s0 + 3);
         assert_eq!(read_stride(s0 + 3), 0);
-        assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
+        assert!(heap.make_listed(0x1234, rec, s0 + 3, &mut held).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        assert!(held.is_empty(), "nothing of it has a place on the card");
     }
 }
 
