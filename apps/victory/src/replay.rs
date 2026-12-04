@@ -146,6 +146,10 @@ pub(crate) struct Replay {
     /// Only write the frame's buffers and the commands of these lists (`3..7`).
     #[arg(long)]
     listing: Option<String>,
+    /// Only write how often the frame's draws and dispatches bind each buffer,
+    /// and by what.
+    #[arg(long)]
+    binds: bool,
     /// Only write what the dispatches of these lists have bound (`3..7`).
     #[arg(long)]
     flow: Option<String>,
@@ -243,6 +247,9 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
         return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
+    }
+    if r.binds {
+        return play::look::binds(&r.folder, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;

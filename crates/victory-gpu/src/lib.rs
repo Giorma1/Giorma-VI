@@ -121,6 +121,16 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(all(windows, test))]
+mod bus_probe;
+#[cfg(all(windows, test))]
+mod tiled_probe;
+#[cfg(all(windows, feature = "ab"))]
+mod waits;
+#[cfg(all(windows, feature = "ab"))]
+mod without;
+#[cfg(all(windows, feature = "ab"))]
+mod reads;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

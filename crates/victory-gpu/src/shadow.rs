@@ -126,6 +126,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// How it is bound ([`crate::reads`]).
+    #[cfg(feature = "ab")]
+    seen: crate::reads::Seen,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3424,6 +3427,20 @@ pub(crate) fn windows() -> [u64; 3] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
 }
 
+/// What was counted of the copies bound since it was last asked
+/// ([`crate::reads`]).
+#[cfg(feature = "ab")]
+pub(crate) fn read_lately() -> Vec<crate::reads::One> {
+    let one = |s: &Shadow| {
+        let what = [s.window, s.card.get().is_some(), s.unsized_asks.load(Ordering::Relaxed) > 0];
+        crate::reads::One::take(&s.seen, (s.start, s.len), what)
+    };
+    let mut out: Vec<_> = LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().filter_map(|s| one(s)).collect();
+    out.extend(buffers_read().values().filter_map(|e| one(e.shadow.as_ref()?)));
+    out.extend(EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values().filter_map(|s| one(&s.0)));
+    out
+}
+
 /// For the memory line, of the windows alive: the bytes of their pages
 /// ever copied from title memory (the rest of each window is memory the
 /// host zeroed and nothing read: what a window made no bigger than what is
@@ -3957,7 +3974,16 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            #[cfg(feature = "ab")]
+            seen: Default::default(),
         }
+    }
+
+    /// `[address, address + len)` is bound by `route` ([`crate::reads`]).
+    #[cfg(feature = "ab")]
+    pub(crate) fn bound(&self, route: usize, address: u64, len: u64) {
+        let from = address.saturating_sub(self.start).min(self.len);
+        self.seen.bound(route, from, (from + len).min(self.len));
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -4932,6 +4958,8 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
+        #[cfg(feature = "ab")]
+        self.seen.took(bytes);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());

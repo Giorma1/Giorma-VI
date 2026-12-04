@@ -1144,6 +1144,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
+        #[cfg(feature = "ab")]
+        shadow.bound(crate::reads::ROOT, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
@@ -1234,6 +1236,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
+        #[cfg(feature = "ab")]
+        shadow.bound(crate::reads::PICKED, address, len);
         Some(((shadow, address, address + len), written))
     };
     // Some slots at a time, on several threads.
@@ -1819,6 +1823,8 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            #[cfg(feature = "ab")]
+            shadow.bound(crate::reads::VERTEX, v.address, u64::from(v.size));
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -1837,6 +1843,8 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
+            #[cfg(feature = "ab")]
+            shadow.bound(crate::reads::INDEX, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
@@ -2212,6 +2220,8 @@ impl State {
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
             s.refresh(list, a, len);
+            #[cfg(feature = "ab")]
+            s.bound(crate::reads::WRITTEN, a, len);
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
@@ -2366,6 +2376,13 @@ impl State {
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
             s.refresh(list, *a, s.left(*a));
+            #[cfg(feature = "ab")]
+            {
+                s.bound(crate::reads::ROOT_TABLE, *a, s.left(*a));
+                crate::reads::head(*a, param, compute, self.pipeline, || {
+                    crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.clone())
+                });
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3791,8 +3808,16 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "ab")]
+        let out = crate::without::left_out(crate::without::DISPATCH, false, p);
+        #[cfg(not(feature = "ab"))]
+        let out = false;
+        if !out {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
+        #[cfg(feature = "ab")]
+        list.did();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4443,8 +4468,17 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "ab")]
+                    let out = crate::pipeline::host_pipeline(self.pipeline as This)
+                        .is_some_and(|p| crate::without::left_out(crate::without::MESH, false, p));
+                    #[cfg(not(feature = "ab"))]
+                    let out = false;
+                    if !out {
+                        // SAFETY: an open list with everything set.
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    }
+                    #[cfg(feature = "ab")]
+                    list.did();
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4928,11 +4962,20 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            #[cfg(feature = "ab")]
+            let out = crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_some_and(|p| crate::without::left_out(crate::without::DRAW, false, p));
+            #[cfg(not(feature = "ab"))]
+            let out = false;
+            if !out {
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
+            #[cfg(feature = "ab")]
+            list.did();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5114,11 +5157,20 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            #[cfg(feature = "ab")]
+            let out = crate::pipeline::host_pipeline(self.pipeline as This)
+                .is_some_and(|p| crate::without::left_out(crate::without::INDEXED, false, p));
+            #[cfg(not(feature = "ab"))]
+            let out = false;
+            if !out {
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
+            #[cfg(feature = "ab")]
+            list.did();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5461,18 +5513,33 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
-                // SAFETY: an open list with everything set; the scratch buffer and
-                // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
-                    list.list.ExecuteIndirect(
-                        &signature,
-                        max,
-                        &bounded,
-                        at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
+                #[cfg(feature = "ab")]
+                let out = {
+                    use crate::without::{self, left_out};
+                    let kind = match kind {
+                        DISPATCH => without::DISPATCH,
+                        MESH => without::MESH,
+                        INDEXED => without::INDEXED,
+                        _ => without::DRAW,
+                    };
+                    left_out(kind, true, p)
                 };
+                #[cfg(not(feature = "ab"))]
+                let out = false;
+                if !out {
+                    // SAFETY: an open list with everything set; the scratch buffer and
+                    // host copies are kept alive by the list, and the signature is cached.
+                    unsafe {
+                        list.list.ExecuteIndirect(
+                            &signature,
+                            max,
+                            &bounded,
+                            at,
+                            counter.as_ref().map(|(s, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        )
+                    };
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -5483,6 +5550,8 @@ impl State {
                 }
             }
         }
+        #[cfg(feature = "ab")]
+        list.did();
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == DISPATCH {
@@ -5729,6 +5798,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
         shadow.refresh(list, address, len);
+        #[cfg(feature = "ab")]
+        shadow.bound(crate::reads::TABLE, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.

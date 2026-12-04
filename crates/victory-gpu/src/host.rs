@@ -1349,6 +1349,9 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// Draws, dispatches and copies since its last wait ([`crate::waits`]).
+    #[cfg(feature = "ab")]
+    pub(crate) work: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -4656,6 +4659,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(feature = "ab")]
+                work: std::sync::atomic::AtomicU64::new(1),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -7135,6 +7140,18 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Work was recorded ([`crate::waits`]).
+    #[cfg(feature = "ab")]
+    pub(crate) fn did(&self) {
+        self.work.store(1, Ordering::Relaxed);
+    }
+
+    /// A wait of `kind` is about to be recorded: whether to leave it out.
+    #[cfg(feature = "ab")]
+    pub(crate) fn without(&self, kind: crate::waits::Wait) -> bool {
+        crate::waits::left_out(kind, self.work.swap(0, Ordering::Relaxed) != 0)
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -10138,6 +10155,12 @@ impl Meter {
         spans::line(frames);
         #[cfg(feature = "ab")]
         parts::line(frames);
+        #[cfg(feature = "ab")]
+        crate::waits::line(frames);
+        #[cfg(feature = "ab")]
+        crate::without::line(frames);
+        #[cfg(feature = "ab")]
+        crate::reads::line(frames, crate::shadow::read_lately);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);

@@ -217,6 +217,187 @@ pub fn flow(
     Ok(())
 }
 
+/// How many views each table of a root signature has (its ranges that have
+/// an end), by parameter.
+fn tables(blob: &[u8]) -> HashMap<u32, Vec<(u32, u32)>> {
+    let mut out = HashMap::new();
+    // SAFETY: a blob the host took; the description lives as long as its maker.
+    unsafe {
+        let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
+        let made = D3D12CreateVersionedRootSignatureDeserializer(
+            blob.as_ptr().cast(),
+            blob.len(),
+            &ID3D12VersionedRootSignatureDeserializer::IID,
+            std::ptr::from_mut(&mut d).cast(),
+        );
+        let (Ok(()), Some(d)) = (made, d) else {
+            return out;
+        };
+        let Ok(desc) = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else {
+            return out;
+        };
+        let desc = &(*desc).Anonymous.Desc_1_1;
+        for param in 0..desc.NumParameters {
+            let p = &*desc.pParameters.add(param as usize);
+            if p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
+                continue;
+            }
+            let table = p.Anonymous.DescriptorTable;
+            let (mut next, mut all) = (0u32, Vec::new());
+            for i in 0..table.NumDescriptorRanges {
+                let r = &*table.pDescriptorRanges.add(i as usize);
+                let at = if r.OffsetInDescriptorsFromTableStart == u32::MAX { next } else { r.OffsetInDescriptorsFromTableStart };
+                if r.NumDescriptors < 1 << 16 {
+                    all.push((at, r.NumDescriptors));
+                    next = at + r.NumDescriptors;
+                }
+            }
+            out.insert(param, all);
+        }
+    }
+    out
+}
+
+/// How often the frame's draws and dispatches bind each buffer, and by what: a
+/// line a buffer, `<id> <bytes> root <n> table <n> vertex <n> index <n> named
+/// <n> slots <n, of the heaps'> <name>`. Named: a root constant is a place in
+/// the heap (32 bytes a slot) from which the buffer's view is at most 16 slots
+/// away, with none empty between. Read from the capture alone.
+pub fn binds(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
+    let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
+    let roots: HashMap<u32, HashMap<u32, Vec<(u32, u32)>>> = frame.roots.iter().map(|(id, b)| (*id, tables(&b.0))).collect();
+    let heaps: HashMap<u32, &wire::DescriptorHeap> = frame.descriptor_heaps.iter().map(|h| (h.id, h)).collect();
+    // Of each buffer: by root views, tables, as vertices, as indices, by
+    // constants.
+    let mut counts: HashMap<u32, [u64; 5]> = HashMap::new();
+    let mut slots: HashMap<u32, u64> = HashMap::new();
+    for (_, n, s) in frame.descriptor_heaps.iter().flat_map(|h| &h.runs) {
+        *slots.entry(s.res).or_default() += u64::from(*n);
+    }
+    let mut late: HashMap<(u32, u32), Slot> = HashMap::new();
+    for s in &frame.submits {
+        for (heap, at, slot) in &s.views {
+            late.insert((*heap, *at), *slot);
+        }
+        let slot_at = |heap: u32, at: u32| -> Slot {
+            if let Some(s) = late.get(&(heap, at)) {
+                return *s;
+            }
+            let Some(h) = heaps.get(&heap) else {
+                return Slot::EMPTY;
+            };
+            let after = h.runs.partition_point(|r| r.0 <= at);
+            match after.checked_sub(1).map(|n| &h.runs[n]) {
+                Some((first, count, slot)) if at - first < *count => *slot,
+                _ => Slot::EMPTY,
+            }
+        };
+        for &l in s.lists.iter().filter(|&&l| l != MISSING) {
+            let mut compute = false;
+            let mut root = [NONE; 2];
+            let mut bound: BTreeMap<(bool, u32), Vec<(usize, u32)>> = BTreeMap::new();
+            let mut tabled: BTreeMap<(bool, u32), (u32, u32)> = BTreeMap::new();
+            let (mut index, mut vertex): (Option<u32>, BTreeMap<u32, u32>) = (None, BTreeMap::new());
+            let mut constants: BTreeMap<(bool, u32), Vec<u32>> = BTreeMap::new();
+            let mut heap_set = NONE;
+            for c in &Cmd::all(&frame.lists[l as usize].commands.0)? {
+                let at = |va: &Va| match va {
+                    Va::At { res, .. } => Some(*res),
+                    _ => None,
+                };
+                match c {
+                    Cmd::Pipeline { pso } => {
+                        compute = frame.pipelines.iter().find(|p| p.id == *pso).is_some_and(|p| {
+                            p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0))
+                        });
+                    }
+                    Cmd::RootSignature { graphics, root: r } => {
+                        root[usize::from(*graphics)] = *r;
+                        bound.retain(|k, _| k.0 != *graphics);
+                        tabled.retain(|k, _| k.0 != *graphics);
+                        constants.retain(|k, _| k.0 != *graphics);
+                    }
+                    Cmd::Heaps { heaps } => heap_set = heaps.first().copied().unwrap_or(NONE),
+                    Cmd::Constants { graphics, param, offset, values } => {
+                        let all = constants.entry((*graphics, *param)).or_default();
+                        let end = *offset as usize + values.len();
+                        if all.len() < end {
+                            all.resize(end, 0);
+                        }
+                        all[*offset as usize..end].copy_from_slice(values);
+                    }
+                    Cmd::RootView { graphics, param, va, .. } => {
+                        bound.insert((*graphics, *param), at(va).map(|r| (0, r)).into_iter().collect());
+                    }
+                    Cmd::Table { graphics, param, heap, slot } => _ = tabled.insert((*graphics, *param), (*heap, *slot)),
+                    Cmd::IndexBuffer { view } => index = view.as_ref().and_then(|v| at(&v.0)),
+                    Cmd::VertexBuffers { start, count, views } => {
+                        for i in 0..*count {
+                            let res = views.as_ref().and_then(|v| v.get(i as usize)).and_then(|v| at(&v.0));
+                            match res {
+                                Some(res) => _ = vertex.insert(start + i, res),
+                                None => _ = vertex.remove(&(start + i)),
+                            }
+                        }
+                    }
+                    c if c.runs_shaders() => {
+                        for (_, res) in bound.iter().filter(|(k, _)| k.0 != compute).flat_map(|(_, r)| r) {
+                            counts.entry(*res).or_default()[0] += 1;
+                        }
+                        for ((graphics, param), (heap, slot)) in tabled.iter().filter(|(k, _)| k.0 != compute) {
+                            let ranges = roots.get(&root[usize::from(*graphics)]).and_then(|r| r.get(param));
+                            for (first, n) in ranges.into_iter().flatten() {
+                                for i in 0..*n {
+                                    let s = slot_at(*heap, slot + first + i);
+                                    if s.kind != slot::EMPTY && s.res != NONE {
+                                        counts.entry(s.res).or_default()[1] += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let mut named: Vec<u32> = Vec::new();
+                        for v in constants.iter().filter(|(k, _)| k.0 != compute).flat_map(|(_, v)| v) {
+                            if v & 31 != 0 || v >> 5 < 64 || heaps.get(&heap_set).is_none_or(|h| v >> 5 >= h.count) {
+                                continue;
+                            }
+                            for m in 0..16 {
+                                let s = slot_at(heap_set, (v >> 5) + m);
+                                if s.kind == slot::EMPTY {
+                                    break;
+                                }
+                                named.push(s.res);
+                            }
+                        }
+                        named.sort_unstable();
+                        named.dedup();
+                        for res in named {
+                            counts.entry(res).or_default()[4] += 1;
+                        }
+                        if !compute {
+                            for res in vertex.values() {
+                                counts.entry(*res).or_default()[2] += 1;
+                            }
+                            if let Some(res) = index.filter(|_| matches!(c, Cmd::DrawIndexed { .. } | Cmd::Indirect { .. })) {
+                                counts.entry(res).or_default()[3] += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for r in &frame.resources {
+        if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+            continue;
+        }
+        let [root, table, vertex, index, named] = counts.get(&r.id).copied().unwrap_or_default();
+        let slots = slots.get(&r.id).copied().unwrap_or(0);
+        line(&format!("{} {} root {root} table {table} vertex {vertex} index {index} named {named} slots {slots} {}", r.id, r.desc.width, r.name));
+    }
+    Ok(())
+}
+
 fn half(b: &[u8]) -> f32 {
     let h = u32::from(u16::from_le_bytes([b[0], b[1]]));
     small(h & 0x7fff, 10) * if h >> 15 == 1 { -1.0 } else { 1.0 }
