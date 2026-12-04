@@ -1166,7 +1166,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
     let gpu = gpu_of(list, &shadow, address);
-    if srv || gpu % 256 == 0 {
+    if srv || gpu.is_multiple_of(256) {
         shadow.refresh(list, address, len);
         crate::near::used(&shadow, if srv { crate::near::FETCHED } else { crate::near::NAMED });
         #[cfg(feature = "ab")]

@@ -288,7 +288,7 @@ fn counted() -> bool {
     }
     let next = CHANCE.get().wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
     CHANCE.set(next);
-    (next >> 32) as u32 % ONE_IN == 0
+    ((next >> 32) as u32).is_multiple_of(ONE_IN)
 }
 
 /// A draw or dispatch reads `shadow`, `weight` worth ([`NAMED`], [`FETCHED`]).
