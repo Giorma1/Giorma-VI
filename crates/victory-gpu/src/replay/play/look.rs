@@ -260,16 +260,18 @@ fn tables(blob: &[u8]) -> HashMap<u32, Vec<(u32, u32)>> {
 
 /// How often the frame's draws and dispatches bind each buffer, and by what: a
 /// line a buffer, `<id> <bytes> root <n> table <n> vertex <n> index <n> named
-/// <n> slots <n, of the heaps'> <name>`. Named: a root constant is a place in
-/// the heap (32 bytes a slot) from which the buffer's view is at most 16 slots
-/// away, with none empty between. Read from the capture alone.
+/// <n> fresh <n> slots <n, of the heaps'> <name>`. Named: a root constant is a
+/// place in the heap (32 bytes a slot) from which the buffer's view is at most 16
+/// slots away, with none empty between; fresh: of these, where that place is one
+/// of the slots we give to tables made anew for a list. Read from the capture
+/// alone.
 pub fn binds(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
     let roots: HashMap<u32, HashMap<u32, Vec<(u32, u32)>>> = frame.roots.iter().map(|(id, b)| (*id, tables(&b.0))).collect();
     let heaps: HashMap<u32, &wire::DescriptorHeap> = frame.descriptor_heaps.iter().map(|h| (h.id, h)).collect();
     // Of each buffer: by root views, tables, as vertices, as indices, by
     // constants.
-    let mut counts: HashMap<u32, [u64; 5]> = HashMap::new();
+    let mut counts: HashMap<u32, [u64; 6]> = HashMap::new();
     let mut slots: HashMap<u32, u64> = HashMap::new();
     for (_, n, s) in frame.descriptor_heaps.iter().flat_map(|h| &h.runs) {
         *slots.entry(s.res).or_default() += u64::from(*n);
@@ -355,7 +357,9 @@ pub fn binds(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
                                 }
                             }
                         }
-                        let mut named: Vec<u32> = Vec::new();
+                        let mut named: Vec<(u32, bool)> = Vec::new();
+                        // (Behind the title's slots, as `HostHeap` lays them out.)
+                        let dynamic = heaps.get(&heap_set).map_or(u32::MAX, |h| h.count.saturating_sub(crate::descriptor::host::DYNAMIC + 1));
                         for v in constants.iter().filter(|(k, _)| k.0 != compute).flat_map(|(_, v)| v) {
                             if v & 31 != 0 || v >> 5 < 64 || heaps.get(&heap_set).is_none_or(|h| v >> 5 >= h.count) {
                                 continue;
@@ -365,13 +369,13 @@ pub fn binds(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
                                 if s.kind == slot::EMPTY {
                                     break;
                                 }
-                                named.push(s.res);
+                                named.push((s.res, v >> 5 >= dynamic));
                             }
                         }
                         named.sort_unstable();
                         named.dedup();
-                        for res in named {
-                            counts.entry(res).or_default()[4] += 1;
+                        for (res, fresh) in named {
+                            counts.entry(res).or_default()[if fresh { 5 } else { 4 }] += 1;
                         }
                         if !compute {
                             for res in vertex.values() {
@@ -391,9 +395,10 @@ pub fn binds(folder: &Path, line: &mut dyn FnMut(&str)) -> Result<()> {
         if r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 {
             continue;
         }
-        let [root, table, vertex, index, named] = counts.get(&r.id).copied().unwrap_or_default();
+        let [root, table, vertex, index, named, fresh] = counts.get(&r.id).copied().unwrap_or_default();
+        let named = named + fresh;
         let slots = slots.get(&r.id).copied().unwrap_or(0);
-        line(&format!("{} {} root {root} table {table} vertex {vertex} index {index} named {named} slots {slots} {}", r.id, r.desc.width, r.name));
+        line(&format!("{} {} root {root} table {table} vertex {vertex} index {index} named {named} fresh {fresh} slots {slots} {}", r.id, r.desc.width, r.name));
     }
     Ok(())
 }

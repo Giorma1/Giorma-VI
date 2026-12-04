@@ -29,7 +29,7 @@ pub(crate) fn buffer_desc(bytes: u64) -> D3D12_RESOURCE_DESC {
 
 pub(crate) struct Rig {
     pub(crate) device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    pub(crate) queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
@@ -97,7 +97,7 @@ impl Rig {
         }
     }
 
-    fn heap(&self, properties: D3D12_HEAP_PROPERTIES, bytes: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
+    pub(crate) fn heap(&self, properties: D3D12_HEAP_PROPERTIES, bytes: u64, flags: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
         let desc = D3D12_HEAP_DESC { SizeInBytes: bytes, Properties: properties, Alignment: 0, Flags: flags };
         let mut made: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -105,14 +105,18 @@ impl Rig {
         made.ok_or_else(windows::core::Error::empty)
     }
 
-    fn placed(&self, heap: &ID3D12Heap, bytes: u64) -> ID3D12Resource {
+    pub(crate) fn placed(&self, heap: &ID3D12Heap, bytes: u64) -> ID3D12Resource {
+        self.placed_at(heap, 0, bytes)
+    }
+
+    pub(crate) fn placed_at(&self, heap: &ID3D12Heap, at: u64, bytes: u64) -> ID3D12Resource {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain creation inside the heap.
-        unsafe { self.device.CreatePlacedResource(heap, 0, &buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
+        unsafe { self.device.CreatePlacedResource(heap, at, &buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
         made.unwrap()
     }
 
-    fn map(&self, of: &ID3D12Resource, at: &[(u32, u32)], heap: &ID3D12Heap, starts: &[u32]) -> f64 {
+    pub(crate) fn map(&self, of: &ID3D12Resource, at: &[(u32, u32)], heap: &ID3D12Heap, starts: &[u32]) -> f64 {
         let began = std::time::Instant::now();
         let coordinates: Vec<_> =
             at.iter().map(|&(x, _)| D3D12_TILED_RESOURCE_COORDINATE { X: x, Y: 0, Z: 0, Subresource: 0 }).collect();
@@ -155,8 +159,6 @@ fn a_buffer_of_pieces_of_both_memories() {
     let card = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let pc_heap = rig.heap(back, bytes, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).expect("a heap in the PC's memory");
     let card_heap = rig.heap(card, bytes, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).expect("a heap on the card");
-    let textures = rig.heap(card, bytes, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES);
-    println!("a heap for textures: {}", textures.is_ok());
     let pc = rig.placed(&pc_heap, bytes);
     let on_card = rig.placed(&card_heap, bytes);
     let read_back = {
@@ -243,13 +245,6 @@ fn a_buffer_of_pieces_of_both_memories() {
     let took = rig.map(&tiled, &all, &pc_heap, &starts);
     right(6, 88_000, read(&mut rig)[6]);
     println!("and back: {took:.3} ms of the CPU");
-    // Pieces of a heap made for textures, behind a buffer.
-    if let Ok(textures) = textures {
-        let took = rig.map(&tiled, &all, &textures, &starts);
-        // SAFETY: live buffers of that size.
-        rig.run(|l| unsafe { l.CopyBufferRegion(&tiled, 0, &pc, 0, bytes) });
-        put(6, 99_000);
-        right(6, 88_000, read(&mut rig)[6]);
-        println!("and from a heap made for textures: right ({took:.3} ms)");
-    }
+    // (Pieces of a heap made for textures only, behind a buffer, the host does
+    // not take: the device is gone, `DXGI_ERROR_INVALID_CALL`.)
 }

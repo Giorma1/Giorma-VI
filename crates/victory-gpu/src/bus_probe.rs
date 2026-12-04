@@ -491,3 +491,179 @@ void main(uint3 id : SV_DispatchThreadID) {
         });
     }
 }
+
+/// Buffers without memory of their own, which show pieces of the PC's memory or
+/// of the card's: what it costs to make them, to change what they show, and to
+/// read through them.
+#[test]
+#[ignore = "on the card: what moving a buffer's memory costs"]
+fn what_moving_costs() {
+    let Some(mut p) = Probe::new() else {
+        println!("no such card, or no counters");
+        return;
+    };
+    const MB: u64 = 1 << 20;
+    const BIG: u64 = 64 * MB;
+    const TILE: u64 = 64 << 10;
+    let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
+    let heap_of = |properties, bytes| p.rig.heap(properties, bytes, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS).expect("a heap");
+    let (pc_heap, card_heap) = (heap_of(back(), BIG), heap_of(heap(D3D12_HEAP_TYPE_DEFAULT), BIG));
+    let (pc, card) = (p.rig.placed(&pc_heap, BIG), p.rig.placed(&card_heap, BIG));
+    let (own_pc, own_card) = (p.buffer(back(), BIG), p.buffer(heap(D3D12_HEAP_TYPE_DEFAULT), BIG));
+    for b in [&pc, &own_pc] {
+        // SAFETY: memory the CPU maps, whole.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            b.Map(0, None, Some(&mut at)).unwrap();
+            std::slice::from_raw_parts_mut(at.cast::<u32>(), (BIG / 4) as usize).iter_mut().enumerate().for_each(|(i, w)| *w = i as u32);
+        }
+    }
+    // SAFETY (here and below): live objects, open lists, inside the buffers.
+    p.rig.run(|l| unsafe {
+        l.CopyBufferRegion(&card, 0, &pc, 0, BIG);
+        l.CopyBufferRegion(&own_card, 0, &pc, 0, BIG);
+    });
+    let reserved = |bytes: u64| {
+        let mut made: Option<ID3D12Resource> = None;
+        unsafe { p.rig.device.CreateReservedResource(&buffer_desc(bytes), D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
+        made.unwrap()
+    };
+    let (shows_pc, shows_card, shows_both) = (reserved(BIG), reserved(BIG), reserved(BIG));
+    let tiles = (BIG / TILE) as u32;
+    p.rig.map(&shows_pc, &[(0, tiles)], &pc_heap, &[0]);
+    p.rig.map(&shows_card, &[(0, tiles)], &card_heap, &[0]);
+    let odd: Vec<(u32, u32)> = (0..tiles / 2).map(|i| (2 * i + 1, 1)).collect();
+    let odd_starts: Vec<u32> = odd.iter().map(|o| o.0).collect();
+    p.rig.map(&shows_both, &[(0, tiles)], &pc_heap, &[0]);
+    p.rig.map(&shows_both, &odd, &card_heap, &odd_starts);
+
+    // Making small ones.
+    const MANY: usize = 2000;
+    let began = std::time::Instant::now();
+    let small: Vec<ID3D12Resource> = (0..MANY).map(|_| reserved(256 << 10)).collect();
+    println!("{MANY} buffers of 256 KB without memory: {:.1} us each", ms(began) * 1000.0 / MANY as f64);
+    let began = std::time::Instant::now();
+    for (i, s) in small.iter().enumerate() {
+        p.rig.map(s, &[(0, 4)], &pc_heap, &[(i as u32 * 4) % tiles]);
+    }
+    println!("each shown 4 pieces of the PC's memory: {:.1} us each", ms(began) * 1000.0 / MANY as f64);
+    let began = std::time::Instant::now();
+    p.rig.run(|_| ());
+    println!("until the queue has done all that: {:.2} ms", ms(began));
+    let began = std::time::Instant::now();
+    let placed: Vec<ID3D12Resource> = (0..MANY).map(|i| p.rig.placed_at(&pc_heap, (i as u64 * 4 * TILE) % BIG, 256 << 10)).collect();
+    println!("{MANY} buffers of 256 KB placed in a heap: {:.1} us each", ms(began) * 1000.0 / MANY as f64);
+    drop(placed);
+    drop(small);
+
+    // SAFETY: as above.
+    let gpu = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
+    let out_at = gpu(&p.out);
+    let views: ID3D12DescriptorHeap = unsafe {
+        p.rig
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1_000_000,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .unwrap()
+    };
+    let table = unsafe { views.GetGPUDescriptorHandleForHeapStart() };
+    let heaps = [Some(views.clone())];
+    let root = p.root.clone();
+    let set = move |l: &ID3D12GraphicsCommandList, pass: &ID3D12PipelineState, src: u64, given: &Given| unsafe {
+        l.SetDescriptorHeaps(&heaps);
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(pass);
+        l.SetComputeRoot32BitConstants(0, 8, given.0.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src);
+        l.SetComputeRootUnorderedAccessView(2, out_at);
+        l.SetComputeRootConstantBufferView(3, src);
+        l.SetComputeRootDescriptorTable(4, table);
+    };
+    let [walk, jump] = ["walk", "jump"].map(|n| p.pass(n).clone());
+    let of = [
+        ("the PC's memory, a buffer of its own", gpu(&own_pc)),
+        ("the PC's memory, placed in a heap", gpu(&pc)),
+        ("the PC's memory, shown", gpu(&shows_pc)),
+        ("the card's memory, a buffer of its own", gpu(&own_card)),
+        ("the card's memory, placed in a heap", gpu(&card)),
+        ("the card's memory, shown", gpu(&shows_card)),
+        ("every other piece from each, shown", gpu(&shows_both)),
+    ];
+    let all = Given::new(BIG as u32 - 1, 64, 0, 4096 * 64, 0);
+    for (name, at) in of {
+        p.phase(&format!("shaders read 64 MB once, dword after dword: {name}"), 67.1, |l| {
+            set(l, &walk, at, &all);
+            unsafe { l.Dispatch(4096, 1, 1) };
+        });
+    }
+    let anywhere = Given::new(BIG as u32 - 1, 16, 0, 0, 0);
+    for (name, at) in of {
+        p.phase(&format!("shaders read a million dwords anywhere in 64 MB: {name}"), 4.2, |l| {
+            set(l, &jump, at, &anywhere);
+            unsafe { l.Dispatch(1024, 1, 1) };
+        });
+    }
+
+    // Changes between submissions, as the queue comes to them.
+    let device = p.rig.device.clone();
+    let queue = p.rig.queue.clone();
+    const LISTS: usize = 100;
+    let lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = (0..LISTS)
+        .map(|_| unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            // (About a quarter of a millisecond of the card's.)
+            set(&l, &walk, gpu(&own_card), &Given::new(BIG as u32 - 1, 64, 0, 4096 * 64, 0));
+            l.Dispatch(4096, 1, 1);
+            l.Close().unwrap();
+            (allocator, l)
+        })
+        .collect();
+    let target = p.rig.device.clone();
+    let others: Vec<ID3D12Resource> = (0..64)
+        .map(|_| {
+            let mut made: Option<ID3D12Resource> = None;
+            unsafe { target.CreateReservedResource(&buffer_desc(4 * MB), D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
+            made.unwrap()
+        })
+        .collect();
+    for changes in [0usize, 1, 4, 16, 64, 0] {
+        let mut took = Vec::new();
+        for round in 0..6u32 {
+            use windows::core::Interface;
+            let mut calls = 0.0;
+            let began = std::time::Instant::now();
+            for (_, l) in &lists {
+                let at = std::time::Instant::now();
+                for other in others.iter().take(changes) {
+                    let heap = if round % 2 == 0 { &card_heap } else { &pc_heap };
+                    p.rig.map(other, &[(0, 64)], heap, &[0]);
+                }
+                calls += ms(at);
+                unsafe { queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]) };
+            }
+            p.rig.run(|_| ());
+            took.push((ms(began), calls));
+        }
+        took.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (all, calls) = took[took.len() / 2];
+        println!("{LISTS} submissions, {changes:>2} buffers of 4 MB shown other memory before each: {all:>7.2} ms, of it {calls:.2} ms in the calls");
+    }
+    let began = std::time::Instant::now();
+    for (_, l) in &lists {
+        use windows::core::Interface;
+        for i in 0..4u32 {
+            // Single pieces, all in one call.
+            let some: Vec<(u32, u32)> = (0..64).map(|t| (t * 2 + i % 2, 1)).collect();
+            let starts: Vec<u32> = some.iter().map(|s| s.0).collect();
+            p.rig.map(&shows_both, &some, if i < 2 { &card_heap } else { &pc_heap }, &starts);
+        }
+        unsafe { queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]) };
+    }
+    p.rig.run(|_| ());
+    println!("{LISTS} submissions, 4 calls of 64 single pieces before each: {:.2} ms", ms(began));
+}
