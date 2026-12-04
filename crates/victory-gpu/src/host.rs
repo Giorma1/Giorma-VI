@@ -4229,7 +4229,9 @@ mod panel;
 mod place;
 mod send;
 pub(crate) use send::{alive as sends_alive, goes_as_words, words_under};
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "ab")]
+mod parts;
+#[cfg(feature = "ab")]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -4873,6 +4875,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "ab")]
+                    let timed = parts::begin(self, list);
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -4951,6 +4955,8 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    #[cfg(feature = "ab")]
+                    parts::end(list, timed, parts::SENDS);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5035,6 +5041,8 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    #[cfg(feature = "ab")]
+                    let timed = parts::begin(self, list);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -5059,6 +5067,8 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(feature = "ab")]
+                    parts::end(list, timed, parts::COMPARES);
                     list.Close()?;
                     list.cast()
                 })()
@@ -5091,6 +5101,8 @@ impl Host {
         unsafe {
             allocator.Reset()?;
             list.Reset(allocator, None)?;
+            #[cfg(feature = "ab")]
+            let timed = parts::begin(self, list);
             // The first use takes a buffer out of the common state by itself.
             let mut states: ByCopy<D3D12_RESOURCE_STATES> = ByCopy::default();
             for p in pairs {
@@ -5107,6 +5119,8 @@ impl Host {
                 let (from, to) = (p.here as u64 - p.from.span().0, p.there as u64 - p.to.span().0);
                 list.CopyBufferRegion(&p.to.buffer, to, &p.from.buffer, from, p.len as u64);
             }
+            #[cfg(feature = "ab")]
+            parts::end(list, timed, parts::ECHOES);
             list.Close()?;
             list.cast()
         }
@@ -6376,7 +6390,7 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "ab")]
             if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
@@ -10120,8 +10134,10 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "ab")]
         spans::line(frames);
+        #[cfg(feature = "ab")]
+        parts::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
