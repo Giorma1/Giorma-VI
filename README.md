@@ -19,7 +19,7 @@ kept close to it, see [Credits](#credits).
 This repository holds **no game files**. You need your own copy; see
 [docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-12-05)
+## Status (2026-12-06)
 
 Measured on **ASUS ROG Zephyrus M15** (Windows 11, Intel i7-10750H 6 cores, **NVIDIA RTX 2060
 Mobile 6 GB** with Intel UHD Optimus, **16 GB RAM**, NVMe SSD). Series S
@@ -29,7 +29,28 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 |---|---|---|---|---|---|
 | Yes | Yes | Yes | Yes (prison & open world) | **~13–16 fps** prison, up to 18 in lighter scenes (was ~10 in November) / **~10–15 fps** open world at 720p DLSS Balanced (5–9 fps in busy places, 1–8 while a new area loads); **2×+ shown fps** with AMD FSR 3 FG or MFG Unlocker DLSS FG | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
 
-### What's new (2026-12-05: release `v2026.12.05`)
+### What's new (2026-12-06: release `v2026.12.06`)
+
+- **Textures in the open world load instead of staying black** (Jason's house
+  at 1080p DLSS Performance, for example):
+  - when the card is full, textures go into the PC's memory; that was allowed
+    only while the PC's memory shared with the card was under 75 % of its
+    budget, and in the open world it is at 75–82 %. So up to 15,000 texture
+    uploads every 5 seconds were held back, and about 7,700 textures still
+    waited after 11 minutes, drawn black;
+  - `Giorma-VI.cmd` now allows 85 % (`VICTORY_TEXTURES_IN_PC_PERCENT=85`; 75
+    stays with frame generation, which needs more memory). Measured at
+    Jason's house: none held back, twice as many textures loaded, the shared
+    memory at most 6.2 of 7.4 GB; the boat mission at 1080p Performance ran 15
+    minutes without a memory error.
+- **Frame generation on a 6 GB card can run the memory out**: a 36-minute
+  session at 720p with the MFG Unlocker failed to allocate memory after 18
+  minutes, after which textures stayed black and the frame rate fell to 4–6
+  fps. Keep frame generation off on 6 GB cards for long sessions.
+- **Updating from `v2026.12.05`:** only `Giorma-VI.cmd` and `README.md`
+  changed; `victory.exe` is the same.
+
+### Earlier: update 4 (2026-12-05, release `v2026.12.05`)
 
 - **Stretched and flickering triangles on characters fixed** (the guard at the
   cell door, people in the hall, up to one frame in six):
@@ -208,7 +229,8 @@ Each is its own commit:
   scene), shared memory 6.0 of 7.4 GB.
 - **`VICTORY_TEXTURES_IN_PC_PERCENT`**: the line of shared GPU memory under
   which textures the card has no room for go to the PC's memory (75 as
-  foxhound has it).
+  foxhound has it; 85 in `Giorma-VI.cmd` since 2026-12-06, 75 with frame
+  generation).
 - **A floor for the stand-in light** (`VICTORY_AMBIENT=<level>+<floor>`, e.g.
   `1.5+0.3`): dark rooms dim instead of black. Off in the launcher.
 - **Window eviction under shared-memory pressure** (`VICTORY_WINDOW_EVICT=1`):
