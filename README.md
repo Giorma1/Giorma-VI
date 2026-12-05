@@ -27,7 +27,7 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
 | Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
 |---|---|---|---|---|---|
-| Yes | Yes | Yes | Yes (prison & open world) | **~13–16 fps** prison, up to 18 in lighter scenes (was ~10 in November) / **~10–15 fps** open world at 720p DLSS Balanced (5–9 fps in busy places, 1–8 while a new area loads); **2×+ shown fps** with AMD FSR 3 FG or MFG Unlocker DLSS FG | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
+| Yes | Yes | Yes | Yes (prison & open world) | **~13–16 fps** prison, up to 18 in lighter scenes (was ~10 in November) / **~10–15 fps** open world at 720p DLSS Balanced (5–9 fps in busy places, 1–8 while a new area loads); **2×+ shown fps** with AMD FSR 3 FG or MFG Unlocker DLSS FG on cards with more than 6 GB (not on 6 GB or less: it runs the memory out) | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
 
 ### What's new (2026-12-06: release `v2026.12.06`)
 
@@ -43,10 +43,11 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
     Jason's house: none held back, twice as many textures loaded, the shared
     memory at most 6.2 of 7.4 GB; the boat mission at 1080p Performance ran 15
     minutes without a memory error.
-- **Frame generation on a 6 GB card can run the memory out**: a 36-minute
-  session at 720p with the MFG Unlocker failed to allocate memory after 18
-  minutes, after which textures stayed black and the frame rate fell to 4–6
-  fps. Keep frame generation off on 6 GB cards for long sessions.
+- **Do not use frame generation on cards with 6 GB of video memory or
+  less**: it needs a lot of memory. A 36-minute session at 720p with the MFG
+  Unlocker on the RTX 2060 6 GB failed to allocate memory after 18 minutes,
+  after which textures stayed black and the frame rate fell to 4–6 fps; it
+  can also crash the game. It stays off by default.
 - **Measured at 1080p DLSS Performance** (no frame generation): the prison
   walk at 11.0 fps at the guard's door, 9.7 in the corridor and 12.1 in the
   hall (while recording, which costs about 15 %: about 11–14 fps in play), no
@@ -354,7 +355,9 @@ and reverses (press V again on foot).
   Series S output (`1280x720`, `1664x936`, `1920x1080`) or Series X output
   (`1440`, `1080to1440`, `4k`), FPS cap (`NONE`, `120`, `60`, `30`), fullscreen,
   F3 stats panel, and all renderer switches.
-- **Frame Generation** (OFF by default for 6 GB stability; requires `DLSS` ON):
+- **Frame Generation** (OFF by default; requires `DLSS` ON). **Do not turn it on
+  with 6 GB of video memory or less**: it uses a lot of memory, textures stay
+  black and the game can crash.
   - **AMD FSR 3 (2X, safest on RTX 20/30):** set `FRAME GENERATION: 2X`,
     `FRAME GEN TYPE: FSR 3 (OLDER CARDS)`, `MFG UNLOCKER: OFF`, then
     `SAVE AND RESTART NOW` (auto-downloads AMD FidelityFX DLLs once, ~30 MB).
@@ -436,9 +439,11 @@ If it crashes: start `Giorma-VI.cmd` again; the game continues from your last sa
   5-9 fps. Walls in shade and nights are dark: the stand-in for the
   ray-traced light does not reach them.
 - Frame generation (AMD FSR 3 2x and MFG Unlocker DLSS FG 2x–6x) is OFF by
-  default on 6 GB VRAM cards to keep VRAM headroom safe; turn it on in F1
-  (`DLSS` must stay ON, and DLSS FG / MFG Unlocker require Windows HAGS). On
-  6 GB VRAM, 2x at Series S 720p is recommended.
+  default. **Do not turn it on with 6 GB of video memory or less**: it needs
+  a lot of memory, and on the RTX 2060 6 GB it ran the memory out after 18
+  minutes (textures black, 4–6 fps); it can crash the game. On cards with
+  more memory turn it on in F1 (`DLSS` must stay ON, and DLSS FG / MFG
+  Unlocker require Windows HAGS).
 - Stretched shapes: the window reach and the copies of twice-mapped memory
   (2026-12-05) fix most; a mesh whose streams lie
   more than 512 KB past its window can still show one for a frame.
