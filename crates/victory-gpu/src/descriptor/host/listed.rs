@@ -50,13 +50,22 @@ pub(crate) struct ListView {
 /// they were made from, in a heap the card does not see.
 pub(crate) struct ListViews {
     recording: u64,
+    /// Another number each time `made` is emptied ([`ListViews::take`]).
+    era: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: Vec<ListView>,
-    /// Where in `made` a record's view is: the record's key and the recording
-    /// (its low half) an entry is of. Entries of other recordings are free, so
-    /// that nothing is cleared between lists.
+    /// Where in `made` a record's view is: the record's key and the era an
+    /// entry is of. Entries of earlier eras are free, so that nothing is
+    /// cleared between lists.
+    ///
+    /// (They were by the recording, which comes back: a thread translates a
+    /// piece of one list, then of another, then the next piece of the first.
+    /// Back at the first, `made` had been emptied, and its old entries pointed
+    /// at what was made since: a draw's slot got another record's view, and
+    /// for one frame objects were drawn from other buffers, stretched or with
+    /// wrong motion. Runs lists2, find0, holds0 of 2026-12-04/05.)
     index: Box<[(u64, u32, u32)]>,
 }
 
@@ -96,7 +105,7 @@ impl ListViews {
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
             let index = vec![(0, 0, 0); INDEX].into_boxed_slice();
-            Some(Box::new(ListViews { recording: 0, heap, step, start, made: Vec::new(), index }))
+            Some(Box::new(ListViews { recording: 0, era: 1, heap, step, start, made: Vec::new(), index }))
         }
     }
 
@@ -108,6 +117,12 @@ impl ListViews {
         if views.recording != recording {
             views.recording = recording;
             views.made.clear();
+            views.era = views.era.wrapping_add(1);
+            if views.era == 0 {
+                // (Once in four billion: entries that old would count again.)
+                views.index.fill((0, 0, 0));
+                views.era = 1;
+            }
         }
         Some(views)
     }
@@ -126,7 +141,7 @@ impl ListViews {
         let mut at = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 50) as usize;
         loop {
             match self.index[at] {
-                (k, recording, i) if recording == self.recording as u32 => {
+                (k, era, i) if era == self.era => {
                     if k == key {
                         return Ok(i as usize);
                     }
@@ -204,7 +219,7 @@ impl ListViews {
             tabled: None,
             view,
         });
-        self.index[free] = (key, self.recording as u32, self.made.len() as u32 - 1);
+        self.index[free] = (key, self.era, self.made.len() as u32 - 1);
         self.made.last_mut()
     }
 }
@@ -297,6 +312,20 @@ mod tests {
         // Of the same memory again: made anew, and up to date for nobody yet.
         let made = views.of(record(7), &mut shown, &mut held).expect("a buffer view");
         assert_eq!(made.behind.as_ref().map(|b| b.fresh), Some(0));
+        views.give();
+        // The first recording again (a thread takes up the next piece of its
+        // list): what it made before is gone, and none of its old records is
+        // taken for one made since.
+        let mut views = ListViews::take(u64::MAX - 5).expect("this thread's");
+        assert!((0..MANY).all(|n| views.known(record(n)).is_none()), "made before the other recording");
+        for n in [9u64, 3, 700] {
+            let made = views.of(record(n), &mut shown, &mut held).expect("a buffer view");
+            assert_eq!(made.behind.as_ref().map(|b| b.address), Some(base + n * 256));
+        }
+        for n in (0..MANY).filter(|n| ![9, 3, 700].contains(n)) {
+            assert!(views.known(record(n)).is_none(), "record {n} is not one of those made");
+        }
+        assert_eq!(views.known(record(3)).and_then(|v| v.behind.as_ref()).map(|b| b.address), Some(base + 3 * 256));
         views.give();
     }
 }
