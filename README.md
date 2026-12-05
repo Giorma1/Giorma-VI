@@ -47,6 +47,10 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
   session at 720p with the MFG Unlocker failed to allocate memory after 18
   minutes, after which textures stayed black and the frame rate fell to 4–6
   fps. Keep frame generation off on 6 GB cards for long sessions.
+- **Measured at 1080p DLSS Performance** (no frame generation): the prison
+  walk at 11.0 fps at the guard's door, 9.7 in the corridor and 12.1 in the
+  hall (while recording, which costs about 15 %: about 11–14 fps in play), no
+  stretched frame; Jason's house 9–13 fps, the boat mission 12–14 fps.
 - **Updating from `v2026.12.05`:** only `Giorma-VI.cmd` and `README.md`
   changed; `victory.exe` is the same.
 
