@@ -10,6 +10,8 @@
 > is no way past ~15 fps in the open world on this hardware, and **frame generation does not fit in 6 GB of video
 > memory**: the memory runs out, textures turn black, the fps drops, and then the game crashes. Keep it off on cards
 > with 6 GB or less. Thank you to everyone who tested it and reported problems!
+>
+> ▶️ **Video of the final release:** [GTA 6 on an RTX 2060 laptop, open world, 720p DLSS Balanced](https://www.youtube.com/watch?v=GShAHAxhjd4)
 
 The other VIctory forks are developed and measured on desktops with 32-64 GB
 of RAM and 12-24 GB cards. On a laptop with 16 GB of RAM and an RTX 2060
@@ -158,7 +160,11 @@ Measured on the same RTX 2060 Mobile 6 GB / 16 GB RAM laptop (720p, DLSS Quality
 The same laptop with the upstream settings: about 3 fps in the prison, black
 walls, crashes after 2-16 minutes.
 
-Videos of this version on that laptop (update 2, recorded on the laptop itself
+The final release (v2026.12.06) on that laptop, open world at 720p with DLSS
+Balanced, no frame generation: [Jason in Key Lento, the gun store and a shootout
+with the police](https://www.youtube.com/watch?v=GShAHAxhjd4).
+
+Videos of update 2 on that laptop (recorded on the laptop itself
 with NVIDIA's recorder, which costs about 2 fps; the overlay shows the real fps,
 GPU and CPU use; 720p with DLSS Quality, no frame generation):
 
