@@ -672,6 +672,18 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// The number of the last asking so far.
+pub(crate) fn last_asking() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the journal holds of `[start, end)`: the pages noted written since
+/// tracking began, in order, with the asking each was last found written by.
+/// Nothing is asked.
+pub(crate) fn noted(start: usize, end: usize) -> Vec<(usize, u64)> {
+    journal().written.range(start / PAGE..end.div_ceil(PAGE)).map(|(&p, &w)| (p, w)).collect()
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -1093,16 +1105,7 @@ fn again(at: usize, most: u32) -> bool {
         return false;
     }
     AGAIN.set((at, times + 1, Some(now)));
-    FAULTS_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
-}
-
-/// Since the last line of the log: write faults sent back by [`again`].
-static FAULTS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// [`FAULTS_AGAIN`], for a line of the log, which begins anew.
-pub(crate) fn faults_again() -> u64 {
-    FAULTS_AGAIN.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The other views of the pages of the blocks in [`OPENING`]: written by way
@@ -1950,10 +1953,13 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// which is under the one given here, and takes it again; noted before, a
 /// copy could read the older bytes with a number above the note's.
 ///
-/// Returns the note's number, and for each 64 KiB block noted the number of
-/// the block's last write before (0: none is known).
-pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+/// Returns the note's number, for each 64 KiB block noted the number of the
+/// block's last write before (0: none is known), and for each block that shows
+/// one of them at another address the block, that one, and the same of it.
+#[allow(clippy::type_complexity)]
+pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>, Vec<(usize, usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
+    let mut before_there = Vec::new();
     let noted;
     // The same pages at other addresses: copies of the memory there have not
     // what was put in either.
@@ -1982,12 +1988,14 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
                 _ => blocks.push((block, part)),
             }
         }
-        for (block, parts) in blocks {
+        for &(block, parts) in &blocks {
             before.push((block, j.note(block, parts, now)));
         }
-        for (_, others) in &elsewhere {
+        for (block, others) in &elsewhere {
+            // (The same parts of it: the same bytes.)
+            let parts = blocks.iter().filter(|b| b.0 == block / PAGE).fold(0, |all, b| all | b.1);
             for other in others {
-                j.note(other / PAGE, WHOLE, now);
+                before_there.push((block / PAGE, other / PAGE, j.note(other / PAGE, if parts == 0 { WHOLE } else { parts }, now)));
             }
         }
     }
@@ -1998,7 +2006,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
     for other in elsewhere.into_iter().flat_map(|(_, others)| others) {
         crate::descriptor::host::remapped(other, BLOCK);
     }
-    (noted, before)
+    (noted, before, before_there)
 }
 
 /// Whether every write of the title's to 64 KiB block `block` so far is in

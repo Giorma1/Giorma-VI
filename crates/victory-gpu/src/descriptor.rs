@@ -846,16 +846,17 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that host heap instance (`id`) still exists.
+/// Gives back runs of dynamic slots (first, how many) of the host heap behind
+/// the title heap at `heap`, if that host heap instance (`id`) still exists;
+/// `held`: a list held something for them, which it lets go.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
+pub(crate) fn release_dynamic(heap: usize, id: u64, runs: &[(u32, u32)], held: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(id, first, n);
+        host.release(id, runs, held);
     }
 }
 
@@ -1666,6 +1667,20 @@ pub(crate) fn unmake_slots(slots: &[(usize, u32)]) -> u64 {
     n
 }
 
+/// The title's slots that show one of the places on the card `ids`
+/// ([`crate::near`]) show the copies' own buffers again. How many there were.
+#[cfg(windows)]
+pub(crate) fn near_back(ids: &std::collections::HashSet<u32>) -> u64 {
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        // SAFETY: a registered heap, live while the lock is held.
+        .filter_map(|&(_, _, at)| unsafe { &*(at as *const Heap) }.host.get()?.as_ref())
+        .map(|host| host.near_back(ids))
+        .sum()
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
@@ -1679,6 +1694,8 @@ fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    #[cfg(all(windows, feature = "ab"))]
+    crate::asks::add(crate::asks::C::Forgotten, 1);
     #[cfg(windows)]
     WAITING
         .lock()

@@ -27,6 +27,18 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether what goes up is taken into memory of the submission's own at all: the
+/// places on the card ([`crate::near`]) are brought up to date that way.
+pub(crate) fn sends_own() -> bool {
+    own() && crate::shadow::cards() && host().is_some_and(|h| h.card_ready())
+}
+
+/// Whether the card can put what changes in a copy of one side into it in its
+/// turn (`crate::shadow::puts_in_turn`): there is what the sends need.
+pub(super) fn turns(shadow: &Shadow) -> bool {
+    !shadow.carded() && crate::shadow::puts_in_turn() && own() && crate::shadow::cards() && host().is_some_and(|h| h.card_ready())
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -115,6 +127,24 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Drop for Memory {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(self.size, Ordering::Relaxed);
+    }
+}
+
+/// The bytes of all of it, those in the air and the spare ones.
+static ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn alive() -> u64 {
+    ALIVE.load(Ordering::Relaxed)
+}
+
+/// The least that is made at once. (It was 8 MiB: a frame's fifteen submissions,
+/// those of two frames in the air, held 300 MB of the PC's memory to send some
+/// hundred KB each.)
+const LEAST: u64 = 1 << 20;
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
@@ -145,13 +175,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = size.max(LEAST).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
+    ALIVE.fetch_add(size, Ordering::Relaxed);
     Some(Memory {
         buffer,
         data: data as usize,
@@ -184,13 +215,25 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    /// Into copies of one side: the copy's buffer, ranges copied (offset in
+    /// the copy, in the memory, bytes).
+    turns: Vec<(ID3D12Resource, Vec<(usize, u64, usize)>)>,
 }
 
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+/// Bytes of title memory that are one piece of work.
+const READ: usize = 256 << 10;
+
+/// Takes what `dirty` sends up out of the CPU sides, and what `turns` puts into
+/// copies of one side, and `near` into places on the card, out of title memory.
+pub(super) fn take(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    turns: &crate::shadow::Turns,
+    near: &[(std::sync::Arc<crate::near::Place>, Vec<(usize, usize)>)],
+) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
@@ -208,6 +251,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
+    let mut reads: Vec<(usize, usize, usize)> = Vec::new();
+    let mut puts = Vec::with_capacity(turns.len() + near.len());
+    // Ranges of a copy that begins at `title`, taken out of title memory.
+    let mut read = |title: usize, ranges: &[(usize, usize)]| {
+        let mut runs = Vec::with_capacity(ranges.len());
+        for &(a, b) in ranges {
+            runs.push((a, at, b - a));
+            // (Long ones in pieces of work.)
+            for from in (a..b).step_by(READ) {
+                reads.push((title + from, at as usize + (from - a), READ.min(b - from)));
+            }
+            at += ((b - a) as u64).next_multiple_of(16);
+        }
+        runs
+    };
+    for (shadow, ranges) in turns {
+        puts.push((shadow.buffer.clone(), read(shadow.span().0 as usize, ranges)));
+    }
+    for (place, ranges) in near {
+        let (of, title) = place.of();
+        // (What the copy itself takes in its turn is there already.)
+        let same = turns.iter().position(|t| t.0.id() == of && t.1 == *ranges);
+        let runs = same.map_or_else(|| read(title, ranges), |i| puts[i].1.clone());
+        puts.push((place.buffer.clone(), runs));
+    }
+    let own_turns = turns.len() as u64;
     if at == 0 {
         return None;
     }
@@ -249,8 +318,17 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
+    if !reads.is_empty() {
+        crate::shadow::TURN_STATS[0].fetch_add(own_turns, Ordering::Relaxed);
+        crate::shadow::TURN_STATS[1].fetch_add(reads.iter().map(|r| r.2 as u64).sum(), Ordering::Relaxed);
+        // (Pages that are not there read as zeros.)
+        crate::land::each_under(reads.len(), &|i| {
+            let (from, to, len) = reads[i];
+            copy_mapped((memory.data + to) as *mut u8, from as *const u8, len, false);
+        });
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own { memory, copies, turns: puts })
 }
 
 impl Own {
@@ -271,6 +349,12 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        for (buffer, runs) in &self.turns {
+            for &(a, from, n) in runs {
+                // SAFETY: the caller's; live buffers, ranges inside them.
+                unsafe { list.CopyBufferRegion(buffer, a as u64, &self.memory.buffer, from, n as u64) };
+            }
+        }
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.

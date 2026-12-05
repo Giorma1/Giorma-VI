@@ -185,6 +185,9 @@ pub struct Report {
     pub busy_ms: Vec<f64>,
     /// Per loop: copies of ours that stand for what the CPU wrote.
     pub delta_ms: Vec<f64>,
+    /// Per loop: from when it was sent to when it had run, in milliseconds of
+    /// the system's clock (for what is measured beside).
+    pub spans: Vec<(f64, f64)>,
     /// Of the last loop, by submission: lists, ms.
     pub submits: Vec<(usize, f64)>,
     /// With detailed timing: ms (median of the loops) and count by category.
@@ -221,6 +224,8 @@ impl Report {
             self.frame_ms.len()
         );
         let _ = writeln!(t, "  loops, ms: {}", ms(&self.frame_ms));
+        let spans: Vec<String> = self.spans.iter().map(|s| format!("{:.1}-{:.1}", s.0, s.1)).collect();
+        let _ = writeln!(t, "  loops, from and to (the system's clock, ms): {}", spans.join(" "));
         let (busy, delta) = (median(&self.busy_ms), median(&self.delta_ms));
         let idle = (self.median_ms() - busy - delta).max(0.0);
         let _ = writeln!(
@@ -280,7 +285,8 @@ impl Report {
 
 /// Whether `--only-buffers` means a buffer: all of `only` match it.
 /// `name=<text in its name>`, `min=<bytes>`, `max=<bytes>`,
-/// `seen=<how the CPU saw it>`, `id=<a>..<b>`; with `!` in front: that does not.
+/// `seen=<how the CPU saw it>`, `id=<a>..<b>`, `ids=<a file of numbers>`; with
+/// `!` in front: that does not.
 fn chosen(r: &wire::Resource, only: &[String]) -> bool {
     only.iter().all(|f| {
         let (no, f) = match f.strip_prefix('!') {
@@ -295,6 +301,7 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
             "seen" => {
                 matches!(&r.place, Place::Committed { props, .. } if format!("{:?}", gpu::seen(props)).eq_ignore_ascii_case(value))
             }
+            "ids" => listed(value, r.id),
             "id" => value.split_once("..").is_some_and(|(a, b)| {
                 (a.parse().unwrap_or(0)..b.parse().unwrap_or(u32::MAX)).contains(&r.id)
             }),
@@ -302,6 +309,21 @@ fn chosen(r: &wire::Resource, only: &[String]) -> bool {
         };
         is != no
     })
+}
+
+/// Whether the file at `path` names resource `id` (read once).
+fn listed(path: &str, id: u32) -> bool {
+    static READ: std::sync::Mutex<BTreeMap<String, HashSet<u32>>> = std::sync::Mutex::new(BTreeMap::new());
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    read.entry(path.to_owned())
+        .or_insert_with(|| match std::fs::read_to_string(path) {
+            Ok(text) => text.split_whitespace().filter_map(|w| w.parse().ok()).collect(),
+            Err(e) => {
+                tracing::error!("{path}: {e}");
+                HashSet::new()
+            }
+        })
+        .contains(&id)
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -837,10 +859,21 @@ impl Player {
                 continue;
             }
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-            let moved = is_buffer && chosen(r, only);
-            if moved && let Place::Committed { props, .. } = &r.place {
-                let seen = gpu::seen(props);
-                let m = moves.entry(format!("{seen:?}")).or_insert((0u32, 0u64));
+            let moved = is_buffer && buffers != Buffers::AsRecorded && chosen(r, only);
+            // (A buffer cut from a heap gets memory of its own when it is one
+            // of those chosen.)
+            let cut = match &r.place {
+                Place::Placed { heap, .. } if moved && !only.is_empty() => {
+                    self.frame.heaps.iter().find(|h| h.id == *heap).map(|h| &h.props)
+                }
+                _ => None,
+            };
+            if moved && let Some(p) = match &r.place {
+                Place::Committed { props, .. } => Some(props),
+                _ => cut,
+            } {
+                let seen = gpu::seen(p);
+                let m = moves.entry(format!("{seen:?}{}", if cut.is_some() { ", cut from heaps" } else { "" })).or_insert((0u32, 0u64));
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let desc = gpu::to_desc(&r.desc);
@@ -853,6 +886,14 @@ impl Player {
             // SAFETY: plain creation from a description the host took.
             let result = unsafe {
                 match &r.place {
+                    Place::Placed { .. } if cut.is_some() => self.device.CreateCommittedResource(
+                        &cut.map(|p| props(p, true)).unwrap_or_default(),
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    ),
                     Place::Placed { heap, offset } => match self._heaps.get(heap) {
                         Some(h) => self.device.CreatePlacedResource(
                             h,
@@ -3200,7 +3241,10 @@ impl Player {
     fn once(&mut self, o: &Options, (built, report): &mut (Sends, Report)) -> Result<Vec<u64>> {
         self.restore(o.restore).context("restoring the recorded frame")?;
         self.fresh = false;
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1e3);
+        let from = now();
         let stamps = self.send(built, o).context("executing recorded command lists")?;
+        report.spans.push((from, now()));
         if let Some((db, _, hash, _)) = self.picture_now().context("reading the replayed picture")? {
             report.pictures.push((db, hash));
         }

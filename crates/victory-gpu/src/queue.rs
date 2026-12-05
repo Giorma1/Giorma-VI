@@ -1053,7 +1053,7 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(feature = "ab")]
         frame_ends();
         return S_OK;
     }
@@ -1097,19 +1097,25 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(all(windows, feature = "ab"))]
     frame_ends();
     S_OK
 }
 
 /// Diagnostics: the title's present is over.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, feature = "ab"))]
 fn frame_ends() {
+    #[cfg(feature = "diagnostics")]
     crate::timeline::presented();
+    #[cfg(feature = "diagnostics")]
     crate::faultbook::frame();
-    crate::ab::presented(|switch, was, will| {
-        if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
+    crate::ab::presented(|switch, _was, will| {
+        #[cfg(feature = "diagnostics")]
+        if switch == "VICTORY_ASYNC_SUBMIT" && _was && !will {
             behind::leave();
+        }
+        if switch == "VICTORY_ALLOC" {
+            crate::alloc::switch(will);
         }
     });
 }

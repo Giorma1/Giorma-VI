@@ -18,6 +18,10 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
+mod alias;
+#[cfg(windows)]
+mod alloc;
+#[cfg(windows)]
 mod black_trace;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -44,6 +48,10 @@ pub mod frame;
 mod book;
 #[cfg(windows)]
 mod heap_marks;
+#[cfg(windows)]
+mod memline;
+#[cfg(windows)]
+mod near;
 #[cfg(windows)]
 mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard, mouse or pad
@@ -104,7 +112,7 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, feature = "ab"))]
 mod ab;
 #[cfg(windows)]
 mod tdr;
@@ -115,6 +123,20 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(all(windows, test))]
+mod bus_probe;
+#[cfg(all(windows, test))]
+mod tiled_probe;
+#[cfg(all(windows, feature = "ab"))]
+mod asks;
+#[cfg(all(windows, feature = "ab"))]
+mod waits;
+#[cfg(all(windows, feature = "ab"))]
+mod without;
+#[cfg(all(windows, feature = "ab"))]
+mod reads;
+#[cfg(windows)]
+mod value_wait;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
@@ -122,6 +144,8 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use value_wait::value_wait;
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

@@ -31,6 +31,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub(crate) mod abi;
+#[cfg(feature = "ab")]
+mod meter;
 pub mod plan;
 
 pub use plan::Mode;
@@ -355,25 +357,8 @@ static JITTERED: AtomicU64 = AtomicU64::new(0);
 static TITLE_MARKERS_ALL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames frame generation makes for each rendered one, as asked for when it
-/// was switched on last ([`frames_to_generate`]).
+/// was switched on last.
 static FG_FRAMES_ASKED: AtomicU32 = AtomicU32::new(0);
-
-/// Frames shown for each rendered one with frame generation
-/// (`VICTORY_FRAMEGEN_FRAMES`, 2 to 4; 2 when unset): 3 and 4 are DLSS
-/// Multi Frame Generation, which RTX 50 cards offer. Asked for as frames to
-/// generate (one less), and no more than frame generation says it can.
-fn frames_to_generate(most: u32) -> u32 {
-    static SHOWN: OnceLock<u32> = OnceLock::new();
-    let shown = *SHOWN.get_or_init(|| {
-        let shown = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(2);
-        if !(2..=4).contains(&shown) {
-            tracing::warn!(shown, "VICTORY_FRAMEGEN_FRAMES: 2, 3 or 4 frames shown for each rendered one; 2 is taken");
-            return 2;
-        }
-        shown
-    });
-    (shown - 1).min(most.max(1))
-}
 
 /// Sets `marker` for `frame` on the title's thread unless it is set for that
 /// frame already; whether it is set now (or was).
@@ -1503,6 +1488,10 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             return fail("a texture cannot be in the state DLSS needs");
         }
         textures[i] = Some((texture, legal));
+    }
+    #[cfg(feature = "ab")]
+    if meter::on() {
+        meter::look(&host.list, &textures, &camera, up.frame_ms);
     }
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,

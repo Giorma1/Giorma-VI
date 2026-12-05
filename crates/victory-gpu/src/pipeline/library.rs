@@ -258,11 +258,15 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The places of those samplers in the driver's table, if known.
+    static PLACES: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The pipelines this thread makes while the guard lives have static
-/// samplers (`samplers`): they are made, never loaded from or stored in the
-/// library, unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+/// samplers (`samplers`): they are kept apart, with the places of those
+/// samplers in their names ([`shelves`]), or, where the places are not known
+/// (`places` is `None`), made and never loaded from or stored in the library
+/// unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
 ///
 /// Why: the card's driver (NVIDIA, 4070 SUPER) keeps static samplers in a
 /// table of its own and puts their places in that table into the compiled
@@ -279,21 +283,27 @@ thread_local! {
 /// run, the image was smooth). Every loaded pipeline with static samplers
 /// may read through another one's: other filters, address modes, levels
 /// and comparisons.
-/// shortcut: they are compiled every run (the driver's own cache on disk
-/// makes that quick); a fixed order of static samplers made before any
-/// pipeline would let the library keep them again.
-pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
-    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+/// (The driver's own cache on disk makes making them quick, but Windows keeps
+/// that by the program's path: a release in a new folder began with none of
+/// them, 3,400 pipelines compiled while the first scenes ran at 2 to 3 frames a
+/// second, most of them black. `samplers` makes the samplers in one order in
+/// every process now, so a pipeline compiled in one is right in another whose
+/// places are the same.)
+pub(crate) fn with_static_samplers(samplers: bool, places: Option<Vec<u32>>) -> StaticSamplers {
+    let before = STATIC_SAMPLERS.replace(samplers && !static_samplers_kept());
+    let places = if samplers && shelves::on() { places } else { None };
+    StaticSamplers(before, PLACES.replace(places))
 }
 
 /// While it lives, the pipelines this thread makes skip the library if they
 /// have static samplers ([`with_static_samplers`]); the setting before it
 /// comes back when it is dropped.
-pub(crate) struct StaticSamplers(bool);
+pub(crate) struct StaticSamplers(bool, Option<Vec<u32>>);
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
         STATIC_SAMPLERS.set(self.0);
+        PLACES.set(self.1.take());
     }
 }
 
@@ -437,6 +447,10 @@ pub(crate) fn trim() {
         // and takes them out of the working set: the documented way to let
         // pages of a mapped file go.
         unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        for (at, len) in shelves::views() {
+            // SAFETY: as above.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        }
         TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
@@ -497,7 +511,7 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
+            let library = open(&device, blob, true);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -517,7 +531,7 @@ fn null_when_empty(bytes: &[u8]) -> *const std::ffi::c_void {
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
-fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+fn open(device: &ID3D12Device1, blob: Blob, main: bool) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         let pointer = null_when_empty(bytes);
         let mut library: Option<ID3D12PipelineLibrary> = None;
@@ -538,9 +552,11 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         match make(blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
+                if main {
+                    BLOB.store(bytes as u64, Ordering::Relaxed);
+                    tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+                }
+                if main && let Blob::Mapped(file) = &blob {
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -554,7 +570,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
             }
             Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
         }
-    } else {
+    } else if main {
         tracing::info!("no host pipeline library yet; starting an empty one");
     }
     // The rejected bytes are let go (a mapped file is unmapped) before the
@@ -584,9 +600,15 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    if STATIC_SAMPLERS.get()
+        && let Some(places) = PLACES.with_borrow(Clone::clone)
+        && let Some(kept) = shelves::asked_for()
+    {
+        return shelves::pipeline(kept, name, &places, load, create);
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
@@ -637,6 +659,237 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Pipelines with static samplers, kept with the places of their samplers in
+/// the driver's table as part of their names ([`with_static_samplers`]): in
+/// libraries of their own, one file after another. A library is written whole
+/// each time something was added to it, so a file is left as it is once it
+/// holds [`FULL`] and the next pipelines go into a new one: a save in play
+/// writes tens of megabytes, not the hundreds there are in all.
+/// `VICTORY_LIBRARY_SAMPLED=0`: they are made every time, as before.
+pub(super) mod shelves {
+    use super::*;
+
+    /// Bytes from which a file gets no more pipelines.
+    const FULL: usize = 48 << 20;
+    /// Files at most: past them pipelines are made and not kept.
+    const MOST: usize = 40;
+
+    pub(super) struct Shelf {
+        library: Library,
+        file: PathBuf,
+        /// Its bytes when it was read or last written.
+        bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    type Shelves = RwLock<Vec<std::sync::Arc<Shelf>>>;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAMPLED").is_none_or(|v| v != "0"))
+    }
+
+    fn file(dir: &std::path::Path, n: usize) -> PathBuf {
+        dir.join(format!("host-pipelines-s{n:03}.bin"))
+    }
+
+    /// The libraries there are, with a last one that takes more; `None` without
+    /// a folder or a host.
+    pub(super) fn all() -> Option<&'static Shelves> {
+        static ALL: OnceLock<Option<Shelves>> = OnceLock::new();
+        ALL.get_or_init(|| {
+            let dir = DIR.get()?;
+            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            let mut shelves = Vec::new();
+            for n in 0..MOST {
+                let file = file(dir, n);
+                let _ = std::fs::create_dir_all(dir);
+                let blob = read(&file);
+                if matches!(blob, Blob::None) {
+                    break;
+                }
+                let library = open(&device, blob, false)?;
+                let bytes = library._blob.bytes().len();
+                // (Refused, for another driver or card: it begins anew, and is
+                // written over at the next save.)
+                shelves.push(std::sync::Arc::new(Shelf { library, file, bytes: bytes.into() }));
+            }
+            let bytes: usize = shelves.iter().map(|s| s.bytes.load(Ordering::Relaxed)).sum();
+            tracing::info!(files = shelves.len(), bytes, "host pipelines with static samplers kept from earlier runs (VICTORY_LIBRARY_SAMPLED=0: not)");
+            if shelves.last().is_none_or(|s| s.bytes.load(Ordering::Relaxed) >= FULL) {
+                let n = shelves.len();
+                shelves.push(std::sync::Arc::new(Shelf { library: open(&device, Blob::None, false)?, file: file(dir, n), bytes: 0.into() }));
+            }
+            Some(RwLock::new(shelves))
+        })
+        .as_ref()
+    }
+
+    /// The file at `path`, mapped (or read), after a save that left a new one
+    /// beside it.
+    fn read(path: &std::path::Path) -> Blob {
+        let next = path.with_extension("next");
+        if next.exists() && std::fs::rename(&next, path).is_err() {
+            tracing::warn!("a file of host pipelines saved last could not take the old one's place");
+        }
+        if mapped()
+            && let Some(file) = Mapped::open(path)
+        {
+            return Blob::Mapped(file);
+        }
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+            _ => Blob::None,
+        }
+    }
+
+    /// A pipeline's name here: what its host description holds and the places
+    /// of its samplers.
+    fn named(name: &str, places: &[u32]) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(name.as_bytes());
+        for p in places {
+            h.update(&p.to_le_bytes());
+        }
+        h.finalize().to_hex()[..32].to_owned()
+    }
+
+    pub(super) fn pipeline(
+        shelves: &Shelves,
+        name: &str,
+        places: &[u32],
+        load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+        create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let name = named(name, places);
+        let wide = HSTRING::from(name.as_str());
+        let now: Vec<_> = shelves.read().unwrap_or_else(|e| e.into_inner()).clone();
+        {
+            let _all = one_call();
+            let _one = same_name(&name);
+            let _call = call("load", &name);
+            for shelf in now.iter().rev() {
+                if let Ok(pso) = load(&shelf.library.library, PCWSTR(wide.as_ptr())) {
+                    LOADED.fetch_add(1, Ordering::Relaxed);
+                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+                    TRIMMED.store(false, Ordering::Relaxed);
+                    return Ok(pso);
+                }
+            }
+        }
+        let pso = {
+            let _call = call("make", &name);
+            create()?
+        };
+        MADE.fetch_add(1, Ordering::Relaxed);
+        // (The last one now: a save may have begun a new one meanwhile.)
+        let last = shelves.read().unwrap_or_else(|e| e.into_inner()).last().cloned();
+        if let Some(shelf) = last
+            && shelf.bytes.load(Ordering::Relaxed) < FULL
+        {
+            let _all = one_call();
+            let _stores = shelf.library.saving.read().unwrap_or_else(|e| e.into_inner());
+            let _call = call("store", &name);
+            // SAFETY: as in `super::pipeline`.
+            if unsafe { shelf.library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+                shelf.library.added.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(pso)
+    }
+
+    /// Writes the last library if something was added to it and the last time
+    /// was a minute ago (or `now`), and begins a new one once it is full.
+    /// Returns the bytes written.
+    pub(super) fn save(now: bool) -> usize {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+        let Some(shelves) = asked() else { return 0 };
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if !now && last.is_some_and(|t| t.elapsed() < EVERY) {
+                return 0;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let Some(last) = shelves.read().unwrap_or_else(|e| e.into_inner()).last().cloned() else { return 0 };
+        let tmp = last.file.with_extension("tmp");
+        let size = {
+            let _all = one_call();
+            let _alone = last.library.saving.write().unwrap_or_else(|e| e.into_inner());
+            if last.library.added.load(Ordering::Relaxed) == 0 {
+                return 0;
+            }
+            // SAFETY: a plain query.
+            let size = unsafe { last.library.library.GetSerializedSize() };
+            let _call = call("serialise", "the pipelines with static samplers");
+            if let Err(e) = serialise(&last.library.library, &tmp, size) {
+                tracing::warn!(error = %e, "host pipelines with static samplers not serialised");
+                let _ = std::fs::remove_file(&tmp);
+                return 0;
+            }
+            last.library.added.store(0, Ordering::Relaxed);
+            size
+        };
+        if let Err(e) = std::fs::rename(&tmp, &last.file).or_else(|_| std::fs::rename(&tmp, last.file.with_extension("next"))) {
+            tracing::warn!(error = %e, "host pipelines with static samplers not saved");
+            return 0;
+        }
+        last.bytes.store(size, Ordering::Relaxed);
+        if size >= FULL
+            && let Some(dir) = DIR.get()
+            && let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())
+        {
+            let mut shelves = shelves.write().unwrap_or_else(|e| e.into_inner());
+            let n = shelves.len();
+            if n < MOST
+                && let Some(library) = open(&device, Blob::None, false)
+            {
+                shelves.push(std::sync::Arc::new(Shelf { library, file: file(dir, n), bytes: 0.into() }));
+            }
+        }
+        size
+    }
+
+    /// [`all`] if a pipeline asked for them already (a save does not open them).
+    fn asked() -> Option<&'static Shelves> {
+        if PLACED.load(Ordering::Relaxed) { all() } else { None }
+    }
+    static PLACED: AtomicBool = AtomicBool::new(false);
+
+    /// The views of the mapped files, for [`super::trim`].
+    pub(super) fn views() -> Vec<(usize, usize)> {
+        let Some(shelves) = asked() else { return Vec::new() };
+        shelves
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|s| match &s.library._blob {
+                Blob::Mapped(file) => Some((file.at.Value as usize, file.len)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// [`all`] for a pipeline that asks.
+    pub(super) fn asked_for() -> Option<&'static Shelves> {
+        PLACED.store(true, Ordering::Relaxed);
+        all()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_name_holds_the_places_of_the_samplers() {
+            assert_eq!(named("a", &[1, 2]), named("a", &[1, 2]));
+            assert_ne!(named("a", &[1, 2]), named("a", &[2, 1]));
+            assert_ne!(named("a", &[1, 2]), named("b", &[1, 2]));
+            assert_ne!(named("a", &[]), named("a", &[0]));
+        }
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
@@ -654,6 +907,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
+    let sampled = shelves::save(now);
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
@@ -708,6 +962,7 @@ pub(crate) fn save(now: bool) {
     match written {
         Ok(()) => tracing::info!(
             bytes,
+            with_static_samplers = sampled,
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -881,7 +1136,7 @@ mod tests {
     fn pipelines_with_static_samplers_skip_the_library() {
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let _guard = with_static_samplers(true, None);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {
@@ -893,7 +1148,7 @@ mod tests {
             assert!(made.is_err());
             assert!(!looked.get(), "the library was asked");
             {
-                let _inner = with_static_samplers(false);
+                let _inner = with_static_samplers(false, None);
                 assert!(!STATIC_SAMPLERS.get());
             }
             assert!(STATIC_SAMPLERS.get());
@@ -906,7 +1161,7 @@ mod tests {
         let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
             return; // no host GPU here
         };
-        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
+        let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16)), true).expect("an empty library");
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));

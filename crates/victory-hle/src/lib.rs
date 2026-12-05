@@ -16,6 +16,9 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
+/// The title's busy waits, for `victory_loader::wait_with`.
+#[cfg(windows)]
+pub use victory_gpu::value_wait;
 
 pub mod modules;
 mod registry;

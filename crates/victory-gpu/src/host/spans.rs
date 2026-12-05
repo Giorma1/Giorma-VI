@@ -28,11 +28,18 @@ pub(super) struct Spans {
     next: usize,
     /// Last submission fence using each query/list/readback pair; 0 is unused.
     last_fence: [u64; SPANS],
+    /// Whose submission each pair stands around ([`WHOSE`]).
+    whose: [u8; SPANS],
+    /// Submissions and their ticks, by that.
+    by: [(u64, u64); WHOSE],
     sums: Sums,
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
 unsafe impl Send for Spans {}
+
+/// The title's drawing, computing and copying queues, and ours.
+const WHOSE: usize = 4;
 
 /// What the stamps read so far add up to.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -87,7 +94,7 @@ impl Sums {
     }
 }
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SPANS").is_some_and(|v| v == "1"))
 }
@@ -128,8 +135,17 @@ impl Host {
                 let at = (spans.data as *const u64).add(2 * i);
                 (at.read_volatile(), at.add(1).read_volatile())
             };
+            let before = spans.sums.busy;
             spans.sums.add(start, end);
+            let by = &mut spans.by[spans.whose[i] as usize];
+            *by = (by.0 + 1, by.1 + (spans.sums.busy - before));
         }
+        spans.whose[i] = match super::two_queues::title_kind() {
+            Some(0) => 0,
+            Some(super::two_queues::COMPUTE) => 1,
+            Some(_) => 2,
+            None => 3,
+        };
         spans.next = (i + 1) % SPANS;
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
@@ -171,6 +187,8 @@ impl Host {
                 ticks_per_ms: self.queue.GetTimestampFrequency()? as f64 / 1000.0,
                 next: 0,
                 last_fence: [0; SPANS],
+                whose: [0; SPANS],
+                by: [(0, 0); WHOSE],
                 sums: Sums::default(),
             })
         }
@@ -184,6 +202,7 @@ static STAMPED: Mutex<(u64, u64, u64, Vec<usize>)> = Mutex::new((0, 0, 0, Vec::n
 
 /// The title's GPU timestamp at `at` was given the value `now` (ticks of 10
 /// ns).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn stamped(at: usize, now: u64) {
     if !on() {
         return;
@@ -200,6 +219,7 @@ pub(crate) fn stamped(at: usize, now: u64) {
 
 /// The viewports' sizes seen (each said once): whether the title draws its
 /// scene at sizes of its choice.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn viewport(width: u32, height: u32) {
     if !on() || width < 1024 || height < 576 {
         return;
@@ -245,6 +265,12 @@ pub(super) fn line(frames: f64) {
         ms(s.between),
         s.longest as f64 / spans.ticks_per_ms,
         s.skipped as f64 / frames
+    );
+    let by = std::mem::take(&mut spans.by);
+    let [drawing, computing, copying, ours] = by.map(|(n, t)| format!("{:.1} in {:.1} ms", n as f64 / frames, t as f64 / spans.ticks_per_ms / frames));
+    tracing::info!(
+        "the card's own stamps by whose submission it was, per frame: of the title's drawing queue {drawing}, of its computing queues \
+         {computing}, of its copying queues {copying}, ours {ours}"
     );
 }
 

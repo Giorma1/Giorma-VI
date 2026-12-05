@@ -382,8 +382,15 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    #[cfg(windows)]
+    victory_loader::wait_with(victory_hle::value_wait);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // The sampling profiler in plain builds too (nothing unless
+    // `VICTORY_PROFILE` is set): a diagnostics build runs slower, and what it
+    // spends its time on is not what a player's does.
+    #[cfg(all(windows, not(feature = "diagnostics")))]
+    victory_loader::profile_on_schedule(|| 0);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

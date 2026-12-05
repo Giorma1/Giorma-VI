@@ -283,6 +283,10 @@ struct Views {
     pages: BTreeMap<(usize, u64), Vec<usize>>,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
+    /// The addresses of those, every one of them, but for pages shown in very
+    /// many views: a range the title's shaders may write is 174 MB of which
+    /// nothing is shown elsewhere, or a mesh's vertices that are.
+    twice: std::collections::BTreeSet<usize>,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
     /// Our own view of a whole section, by its handle (0: the host gave
@@ -296,6 +300,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: BTreeMap::new(),
     pages_twice: 0,
+    twice: std::collections::BTreeSet::new(),
     sections: Vec::new(),
     whole: Vec::new(),
 });
@@ -345,6 +350,24 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
             let twice = shown.len() == 2;
+            // (Not what is shown in very many views: `shown_elsewhere` leaves those out.)
+            match shown.len() {
+                0 | 1 => {}
+                2 => {
+                    let both = [shown[0], shown[1]];
+                    v.twice.extend(both);
+                }
+                n if n <= crate::watch::MANY_VIEWS => {
+                    v.twice.insert(at + k * K64);
+                }
+                n if n == crate::watch::MANY_VIEWS + 1 => {
+                    let all = shown.clone();
+                    all.iter().for_each(|page| {
+                        v.twice.remove(page);
+                    });
+                }
+                _ => {}
+            }
             v.pages_twice += usize::from(twice);
         }
     }
@@ -376,6 +399,16 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 let before = pages.len();
                 pages.retain(|&shown| shown != page);
                 let after = pages.len();
+                let many = crate::watch::MANY_VIEWS;
+                let left = if after == 1 || before == many + 1 && after == many { pages.clone() } else { Vec::new() };
+                if (2..=many).contains(&before) {
+                    v.twice.remove(&page);
+                    if after == 1 {
+                        v.twice.remove(&left[0]);
+                    }
+                } else if before > many {
+                    v.twice.extend(left);
+                }
                 if after == 0 {
                     v.pages.remove(&key);
                 }
@@ -394,16 +427,24 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     if start >= end || v.pages_twice == 0 {
         return out;
     }
-    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
-    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
-        let from = start.max(base) & !(K64 - 1);
-        for page in (from..end.min(base + bytes)).step_by(K64) {
-            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+    // The view the last page was in.
+    let mut view = (0usize, 0usize, 0usize, 0u64);
+    for &page in v.twice.range(start & !(K64 - 1)..end) {
+        if !(view.0..view.0 + view.1).contains(&page) {
+            let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
                 continue;
             };
-            if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
-                out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
-            }
+            view = (base, bytes, section, offset);
+        }
+        let (base, bytes, section, offset) = view;
+        if page >= base + bytes {
+            continue;
+        }
+        let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+            continue;
+        };
+        if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
+            out.push((page, shown.iter().copied().filter(|&at| at != page).collect()));
         }
     }
     out

@@ -131,6 +131,9 @@ fn fill() {
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+        // (Cut from blocks, buffers of the PC's memory need none in store:
+        // `crate::pool::buffer`.)
+        let shared = if crate::pool::buffers_on() { want } else { shared };
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
