@@ -19,7 +19,7 @@ kept close to it, see [Credits](#credits).
 This repository holds **no game files**. You need your own copy; see
 [docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-12-02)
+## Status (2026-12-05)
 
 Measured on **ASUS ROG Zephyrus M15** (Windows 11, Intel i7-10750H 6 cores, **NVIDIA RTX 2060
 Mobile 6 GB** with Intel UHD Optimus, **16 GB RAM**, NVMe SSD). Series S
@@ -27,9 +27,52 @@ profile, `Giorma-VI.cmd` (720p output in a 1920x1080 window, DLSS Quality).
 
 | Loads | Boots | Menu | In-game | FPS prison / open world | Stability |
 |---|---|---|---|---|---|
-| Yes | Yes | Yes | Yes (prison & open world) | **~13–14 fps** prison, up to 18 in lighter scenes (was ~10) / **~9–13 fps** open world (5–9 fps in busy places or while a new area loads); **2×+ shown fps** with AMD FSR 3 FG or MFG Unlocker DLSS FG | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
+| Yes | Yes | Yes | Yes (prison & open world) | **~13–16 fps** prison, up to 18 in lighter scenes (was ~10 in November) / **~10–15 fps** open world at 720p DLSS Balanced (5–9 fps in busy places, 1–8 while a new area loads); **2×+ shown fps** with AMD FSR 3 FG or MFG Unlocker DLSS FG | Plays without crashing in normal play. Crashes on big scene changes: **loading a save from the pause menu** and **skipping a cutscene that goes from inside a building to the open world** (see Known issues). |
 
-### What's new (2026-12-02: release `v2026.12.02`)
+### What's new (2026-12-05: release `v2026.12.05`)
+
+- **Stretched and flickering triangles on characters fixed** (the guard at the
+  cell door, people in the hall, up to one frame in six):
+  - the game shows the same 64 KB pages of graphics memory at two addresses,
+    and the emulator keeps one copy on the card for each. With frames prepared
+    ahead, the next frame read the second copy before what the shaders had
+    written into the first one reached it, so a body was drawn from two
+    moments;
+  - now the card copies what shaders write into the other copies of the same
+    memory, right behind the lists that write it (`alias.rs`;
+    `VICTORY_ALIAS=0` turns it off);
+  - counted frame by frame in recordings of the guard at 720p DLSS Quality
+    (Balanced hardly showed it): 45 of 259 frames stretched without it, 0 of
+    541 with it, 0 of 619 with this release. It costs no fps.
+- **Faster in the prison**, 10–14 % against `v2026.12.02` on the same scripted
+  walk with the launcher's own settings at 720p DLSS Balanced (measured while
+  recording, which costs about 15 %): at the guard's door 10.1 → 11.4 fps, in
+  the corridor 10.1 → 11.2, in the hall 11.9 → 13.5.
+  - **The memory the card reads most gets a copy in the card's own memory**
+    (`near.rs`, 5 % of the card's budget; `VICTORY_NEAR=0` turns it off). This
+    laptop's card reads the PC's memory over 8 PCIe lanes without resizable
+    BAR, only 4–5 GB/s for the small scattered reads shaders make, and the
+    game's vertices and tables are read again for every draw. About 70 % of
+    those reads now stay on the card.
+  - **Less processor work for the 8 threads that translate the game's command
+    lists**: a list makes each view once and copies it (`VICTORY_LIST_VIEWS`),
+    holds what its descriptor slots show once instead of once per slot
+    (`VICTORY_LIST_HOLDS`), remembers address lookups
+    (`VICTORY_QUICK_WINDOWS`), and brings a buffer view up to date once until
+    it writes game memory (`VICTORY_BUFFERS_ONCE`). Together 265 → 222 ms of
+    processor time a frame at the door.
+  - **The game's busy waits are real waits** (`VICTORY_VALUE_WAITS`): one of
+    its threads polled the card's progress with 40 % of a processor core at
+    the door; it now sleeps until the value is written.
+  - Each of these can be turned off with its variable set to `0` in
+    `victory-settings.txt`.
+- **15 minutes in the open world** (the boat mission, 720p DLSS Balanced): no
+  crash, 10–15 fps once the area had loaded, shared GPU memory at most 5.2 of
+  7.4 GB, the card's memory at most 4.7 of 5.2 GB.
+- **Updating from `v2026.12.02`:** replace the files; `Setup-Giorma-VI.cmd` and
+  `Build-Pipelines.cmd` are not needed again.
+
+### Earlier: update 3 (2026-12-02, release `v2026.12.02`)
 
 - **Black textures fixed (painted lockers & bare indoor metals):**
   - `VICTORY_SPAN_FIX=1` keeps non-overlapping small (<4 KB) texture descriptors in `HEAD` instead of dropping them, fixing black painted lockers and small prop surfaces.
@@ -189,6 +232,14 @@ Each is its own commit:
   joining (`VICTORY_JOIN_PARTS=16`, `VICTORY_JOIN_LISTS=96`,
   `VICTORY_LATE_WAIT_LISTS=512`), cutting prison scene frame time from 98.1 ms
   to 77.3 ms (~10 → ~13 fps, p95 138 → 84–94 ms).
+- **Shader writes reach every copy of twice-mapped memory** (`alias.rs`,
+  `VICTORY_ALIAS`): the fix for the stretched triangles above.
+- **Near places** (`near.rs`, `VICTORY_NEAR`, `VICTORY_NEAR_MB`): uses of each
+  window of game memory are counted, and the ones read most for their size get
+  a second copy in the card's memory, kept up to date from the first.
+- **Cheaper list translation** (`descriptor/host/listed.rs`, `shadow.rs`,
+  `draw.rs`, `value_wait.rs`; `VICTORY_LIST_HOLDS`, `VICTORY_QUICK_WINDOWS`,
+  `VICTORY_BUFFERS_ONCE`, `VICTORY_VALUE_WAITS`): see What's new above.
 - **Black texture fixes for indoor props and metals** (`victory-gpu`):
   `VICTORY_SPAN_FIX=1` preserves non-overlapping <4 KB descriptor spans under
   `Rule::Start` (fixing black painted lockers), and `VICTORY_SPECULAR_FLOOR=1`
@@ -362,7 +413,8 @@ If it crashes: start `Giorma-VI.cmd` again; the game continues from your last sa
   default on 6 GB VRAM cards to keep VRAM headroom safe; turn it on in F1
   (`DLSS` must stay ON, and DLSS FG / MFG Unlocker require Windows HAGS). On
   6 GB VRAM, 2x at Series S 720p is recommended.
-- Stretched shapes: the window reach fixes most; a mesh whose streams lie
+- Stretched shapes: the window reach and the copies of twice-mapped memory
+  (2026-12-05) fix most; a mesh whose streams lie
   more than 512 KB past its window can still show one for a frame.
 - No ray tracing, as upstream: a stand-in estimates the indirect light.
 - The title's 64-lane compute programs now run on NVIDIA's 32-lane waves
