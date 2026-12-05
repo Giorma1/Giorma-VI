@@ -4,6 +4,13 @@
 
 **VIctory for low-memory PCs: 16 GB of RAM and a 6 GB NVIDIA card.**
 
+> 🏁 **Final release: [v2026.12.06](https://github.com/Giorma1/Giorma-VI/releases). The project will not continue.**
+> This is the maximum raw performance of GTA VI on the laptop below: its graphics card is busy 90–96 % of every
+> frame, and with 6 GB of video memory most textures have to live in the PC's memory. Without frame generation there
+> is no way past ~15 fps in the open world on this hardware, and **frame generation does not fit in 6 GB of video
+> memory**: the memory runs out, textures turn black, the fps drops, and then the game crashes. Keep it off on cards
+> with 6 GB or less. Thank you to everyone who tested it and reported problems!
+
 The other VIctory forks are developed and measured on desktops with 32-64 GB
 of RAM and 12-24 GB cards. On a laptop with 16 GB of RAM and an RTX 2060
 Mobile 6 GB the same builds ran at about 3 fps, drew the walls black and
@@ -19,7 +26,7 @@ kept close to it, see [Credits](#credits).
 This repository holds **no game files**. You need your own copy; see
 [docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-12-06)
+## Status (2026-12-06, final)
 
 Measured on **ASUS ROG Zephyrus M15** (Windows 11, Intel i7-10750H 6 cores, **NVIDIA RTX 2060
 Mobile 6 GB** with Intel UHD Optimus, **16 GB RAM**, NVMe SSD). Series S
